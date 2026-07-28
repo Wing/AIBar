@@ -8,6 +8,26 @@ final class MenuBarStatusItemView: NSControl {
         }
     }
 
+    /// When true, the item collapses to a single centered status icon at a fixed
+    /// ~22px width instead of the multi-line numeric readout. Popover content and
+    /// click/tooltip behavior are unaffected.
+    var isCompact: Bool = false {
+        didSet {
+            guard isCompact != oldValue else { return }
+            invalidateIntrinsicContentSize()
+            needsDisplay = true
+        }
+    }
+
+    /// Icon shown in compact mode: a chart glyph normally, or a warning glyph when
+    /// the lowest visible remaining quota is low. Callers pass `UsageStore.menuBarSymbol`.
+    var compactSymbolName: String = "chart.bar.fill" {
+        didSet {
+            guard isCompact, compactSymbolName != oldValue else { return }
+            needsDisplay = true
+        }
+    }
+
     override var isHighlighted: Bool {
         didSet {
             updateColors()
@@ -16,6 +36,7 @@ final class MenuBarStatusItemView: NSControl {
     }
 
     var preferredWidth: CGFloat {
+        guard !isCompact else { return Self.compactWidth }
         let visibleLines = visibleLines
         return ceil(
             Self.horizontalPadding * 2
@@ -39,6 +60,8 @@ final class MenuBarStatusItemView: NSControl {
     private static let iconCodeSpacing: CGFloat = 3
     private static let columnSpacing: CGFloat = 6
     private static let rowGap: CGFloat = 1
+    private static let compactWidth: CGFloat = 22
+    private static let compactIconSize: CGFloat = 15
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -64,7 +87,11 @@ final class MenuBarStatusItemView: NSControl {
             textColor = .labelColor
         }
 
-        drawLines(color: textColor)
+        if isCompact {
+            drawCompactIcon(color: textColor)
+        } else {
+            drawLines(color: textColor)
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -124,6 +151,17 @@ final class MenuBarStatusItemView: NSControl {
         }
     }
 
+    private func drawCompactIcon(color: NSColor) {
+        let size = Self.compactIconSize
+        let rect = NSRect(
+            x: floor((bounds.width - size) / 2),
+            y: floor((bounds.height - size) / 2),
+            width: size,
+            height: size
+        )
+        drawIcon(compactSymbolName, in: rect, color: color, pointSize: size)
+    }
+
     private func drawText(_ text: String, in rect: NSRect, alignment: NSTextAlignment, color: NSColor) {
         let style = NSMutableParagraphStyle()
         style.alignment = alignment
@@ -139,8 +177,8 @@ final class MenuBarStatusItemView: NSControl {
         )
     }
 
-    private func drawIcon(_ symbolName: String, in rect: NSRect, color: NSColor) {
-        guard let image = symbolImage(named: symbolName) else { return }
+    private func drawIcon(_ symbolName: String, in rect: NSRect, color: NSColor, pointSize: CGFloat = MenuBarStatusItemView.iconSize) {
+        guard let image = symbolImage(named: symbolName, pointSize: pointSize) else { return }
         image.drawTinted(in: rect, color: color)
     }
 
@@ -156,8 +194,8 @@ final class MenuBarStatusItemView: NSControl {
         (text as NSString).size(withAttributes: [.font: Self.lineFont]).width
     }
 
-    private func symbolImage(named name: String) -> NSImage? {
-        let configuration = NSImage.SymbolConfiguration(pointSize: Self.iconSize, weight: .regular)
+    private func symbolImage(named name: String, pointSize: CGFloat) -> NSImage? {
+        let configuration = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .regular)
         let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
             .withSymbolConfiguration(configuration)
         image?.isTemplate = true

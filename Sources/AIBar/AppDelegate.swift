@@ -97,6 +97,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func updateStatusItem() {
         guard let statusItem, let statusView else { return }
+        statusView.isCompact = store.preferences.layoutMode == .compact
+        statusView.compactSymbolName = store.menuBarSymbol
         statusView.lines = store.menuBarLines
         statusView.toolTip = store.menuBarTitle
         statusItem.length = statusView.preferredWidth

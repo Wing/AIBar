@@ -28,12 +28,35 @@ enum ProviderDisplayMode: String, CaseIterable, Identifiable {
     }
 }
 
+/// How the menu bar item itself renders: the existing multi-line numeric readout,
+/// or a single ~22px status icon. The popover's provider cards are unaffected by
+/// this choice either way.
+enum MenuBarLayoutMode: String, CaseIterable, Identifiable {
+    case numeric
+    case compact
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .numeric: return "數字"
+        case .compact: return "精簡"
+        }
+    }
+}
+
 final class DisplayPreferences: ObservableObject {
     static let shared = DisplayPreferences()
 
     @Published var mode: ProviderDisplayMode {
         didSet {
             defaults.set(mode.rawValue, forKey: Self.modeKey)
+        }
+    }
+
+    @Published var layoutMode: MenuBarLayoutMode {
+        didSet {
+            defaults.set(layoutMode.rawValue, forKey: Self.layoutModeKey)
         }
     }
 
@@ -48,6 +71,7 @@ final class DisplayPreferences: ObservableObject {
 
     private static let modeKey = "display.mode"
     private static let orderKey = "display.providerOrder"
+    private static let layoutModeKey = "display.layoutMode"
 
     private let defaults: UserDefaults
 
@@ -55,6 +79,7 @@ final class DisplayPreferences: ObservableObject {
         self.defaults = defaults
         mode = ProviderDisplayMode(rawValue: defaults.string(forKey: Self.modeKey) ?? "") ?? .all
         providerOrder = defaults.stringArray(forKey: Self.orderKey) ?? []
+        layoutMode = MenuBarLayoutMode(rawValue: defaults.string(forKey: Self.layoutModeKey) ?? "") ?? .numeric
     }
 
     /// Reorders `source` to sit just before `target`, using the currently displayed

@@ -140,7 +140,9 @@ final class UsageStore: ObservableObject {
             cardHeights: providerCardHeights,
             hasErrors: !snapshot.errors.isEmpty
         )
-        let controlsHeight: CGFloat = 41
+        // Two stacked segmented-control rows (provider display + menu bar layout);
+        // must stay in sync with UsagePopover's `displayControls`.
+        let controlsHeight: CGFloat = 81
         let footerHeight: CGFloat = 28
         let verticalPadding: CGFloat = 24
         let errorHeight: CGFloat = snapshot.errors.isEmpty ? 0 : min(86, 32 + CGFloat(snapshot.errors.count) * 17)

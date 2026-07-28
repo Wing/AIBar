@@ -83,16 +83,30 @@ struct UsagePopover: View {
     }
 
     private var displayControls: some View {
-        HStack(spacing: 10) {
-            Text("顯示")
-                .frame(width: 34, alignment: .leading)
-            Picker("顯示", selection: displayModeBinding) {
-                ForEach(ProviderDisplayMode.allCases) { mode in
-                    Text(mode.title).tag(mode)
+        VStack(spacing: 6) {
+            HStack(spacing: 10) {
+                Text("顯示")
+                    .frame(width: 34, alignment: .leading)
+                Picker("顯示", selection: displayModeBinding) {
+                    ForEach(ProviderDisplayMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
                 }
+                .labelsHidden()
+                .pickerStyle(.segmented)
             }
-            .labelsHidden()
-            .pickerStyle(.segmented)
+
+            HStack(spacing: 10) {
+                Text("版面")
+                    .frame(width: 34, alignment: .leading)
+                Picker("版面", selection: layoutModeBinding) {
+                    ForEach(MenuBarLayoutMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+            }
         }
         .font(.system(size: 12, weight: .semibold))
         .foregroundStyle(AppColors.secondary)
@@ -104,6 +118,13 @@ struct UsagePopover: View {
         Binding(
             get: { store.preferences.mode },
             set: { store.preferences.mode = $0 }
+        )
+    }
+
+    private var layoutModeBinding: Binding<MenuBarLayoutMode> {
+        Binding(
+            get: { store.preferences.layoutMode },
+            set: { store.preferences.layoutMode = $0 }
         )
     }
 
