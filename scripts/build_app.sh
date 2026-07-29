@@ -20,4 +20,6 @@ BUILD_NUMBER="$(date '+%Y%m%d.%H%M')"
 plutil -replace CFBundleVersion -string "$BUILD_NUMBER" "$CONTENTS_DIR/Info.plist"
 
 chmod +x "$MACOS_DIR/AIBar"
+codesign --force --sign - "$APP_DIR"
+codesign --verify --deep --strict "$APP_DIR"
 echo "$APP_DIR"

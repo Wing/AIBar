@@ -21,10 +21,12 @@ final class UsageStore: ObservableObject {
     @Published private(set) var nextRefreshAt = Date().addingTimeInterval(60)
 
     let preferences: DisplayPreferences
+    let launchAtLogin = LaunchAtLoginController()
 
     private static let refreshInterval: TimeInterval = 60
     private var refreshTimer: DispatchSourceTimer?
     private var preferenceCancellable: AnyCancellable?
+    private var launchAtLoginCancellable: AnyCancellable?
     // Holds the process in an "active" state so macOS App Nap does not suspend the
     // background refresh timer/network while this menu-bar-only (LSUIElement) app is idle.
     private var backgroundActivity: NSObjectProtocol?
@@ -140,9 +142,10 @@ final class UsageStore: ObservableObject {
             cardHeights: providerCardHeights,
             hasErrors: !snapshot.errors.isEmpty
         )
-        // Two stacked segmented-control rows (provider display + menu bar layout);
-        // must stay in sync with UsagePopover's `displayControls`.
-        let controlsHeight: CGFloat = 81
+        // Three stacked rows (provider display, menu bar layout, launch at login),
+        // plus an extra line when the launch-at-login hint is shown; must stay in
+        // sync with UsagePopover's `displayControls`.
+        let controlsHeight: CGFloat = 116 + (launchAtLogin.showsHint ? 20 : 0)
         let footerHeight: CGFloat = 28
         let verticalPadding: CGFloat = 24
         let errorHeight: CGFloat = snapshot.errors.isEmpty ? 0 : min(86, 32 + CGFloat(snapshot.errors.count) * 17)
@@ -179,6 +182,10 @@ final class UsageStore: ObservableObject {
         timer.resume()
 
         preferenceCancellable = preferences.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+
+        launchAtLoginCancellable = launchAtLogin.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
     }

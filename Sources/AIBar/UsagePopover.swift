@@ -4,10 +4,17 @@ import UniformTypeIdentifiers
 
 struct UsagePopover: View {
     @ObservedObject var store: UsageStore
+    @ObservedObject private var launchAtLogin: LaunchAtLoginController
     var onManageAccounts: () -> Void = {}
     @State private var draggedKey: String?
 
     private let providerRowSpacing = UsageStore.providerRowSpacing
+
+    init(store: UsageStore, onManageAccounts: @escaping () -> Void = {}) {
+        self.store = store
+        self.launchAtLogin = store.launchAtLogin
+        self.onManageAccounts = onManageAccounts
+    }
 
     var body: some View {
         ZStack {
@@ -48,6 +55,7 @@ struct UsagePopover: View {
         }
         .environment(\.colorScheme, .light)
         .onAppear {
+            launchAtLogin.refreshStatus()
             Task { await store.refresh() }
         }
     }
@@ -107,11 +115,62 @@ struct UsagePopover: View {
                 .labelsHidden()
                 .pickerStyle(.segmented)
             }
+
+            HStack(spacing: 10) {
+                Text("啟動")
+                    .frame(width: 34, alignment: .leading)
+                Toggle("登入時自動啟動 AIBar", isOn: launchAtLoginBinding)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .help("登入 macOS 時自動啟動 AIBar")
+                    .accessibilityLabel("登入時自動啟動 AIBar")
+                Text("登入時自動啟動")
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                if launchAtLogin.status == .requiresApproval {
+                    Button("前往系統設定") {
+                        launchAtLogin.openLoginItemsSettings()
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(AppColors.codexAccent)
+                    .help("前往「系統設定 > 一般 > 登入項目」核准 AIBar")
+                }
+            }
+
+            if let hint = launchAtLoginHint {
+                Text(hint)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Color(red: 0.70, green: 0.15, blue: 0.15))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
         .font(.system(size: 12, weight: .semibold))
         .foregroundStyle(AppColors.secondary)
         .controlSize(.small)
         .padding(.top, 7)
+    }
+
+    private var launchAtLoginBinding: Binding<Bool> {
+        Binding(
+            get: { launchAtLogin.isEnabled },
+            set: { launchAtLogin.setEnabled($0) }
+        )
+    }
+
+    private var launchAtLoginHint: String? {
+        if let message = launchAtLogin.lastErrorMessage {
+            return message
+        }
+        switch launchAtLogin.status {
+        case .requiresApproval:
+            return "需在「系統設定」的登入項目中核准後才會生效"
+        case .notFound:
+            return "系統找不到此登入項目，請重新啟動 AIBar 後再試"
+        default:
+            return nil
+        }
     }
 
     private var displayModeBinding: Binding<ProviderDisplayMode> {

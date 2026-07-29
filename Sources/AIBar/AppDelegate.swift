@@ -118,6 +118,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         guard let statusView else { return }
         statusView.isHighlighted = true
+        store.launchAtLogin.refreshStatus()
         updatePopoverSize()
         popover.show(relativeTo: statusView.bounds, of: statusView, preferredEdge: .minY)
 
