@@ -16,6 +16,8 @@ A macOS menu bar app for checking local Codex usage and multiple Claude Code acc
 - 支援多個 Claude Code 帳號，可用 email 區分各帳號
 - 可只顯示 Codex、只顯示 Claude，或同時顯示兩者
 - 可拖曳卡片調整 Codex / Claude 帳號顯示順序
+- 選單列版面可切換「數字」與「精簡」；精簡版面只顯示單一狀態圖示，預設仍是「數字」
+- 可設定登入 macOS 時自動啟動 AIBar
 - 設定與快取保存在本機；額外 Claude 帳號只向 Claude 官方查詢額度
 
 ## 環境要求
@@ -38,6 +40,23 @@ A macOS menu bar app for checking local Codex usage and multiple Claude Code acc
 
 有兩個以上 Claude 帳號時，卡片會以 email 區分；選單列則顯示所有帳號中最低的剩餘百分比，方便先看到最接近用完的帳號。
 
+## 選單列版面
+
+彈出視窗的「版面」可切換選單列項目的顯示方式，預設是「數字」。
+
+- **數字**：原本的多行讀數，最多兩行，每行是圖示、代號與剩餘百分比。
+- **精簡**：只顯示單一狀態圖示，選單列寬度固定約 22px。圖示平常是長條圖；當目前可見帳號中最低剩餘額度為 20% 或更低，或這次讀取出現錯誤時，會換成警告圖示。
+
+兩種版面都不影響彈出視窗的卡片內容：把滑鼠停在選單列項目上仍會看到完整讀數，點一下也照樣打開彈出視窗。
+
+## 登入時自動啟動
+
+彈出視窗的「啟動」開關可設定登入 macOS 時自動啟動 AIBar。這個開關直接反映 macOS 自己的登入項目紀錄（`SMAppService`），AIBar 不另外保存狀態，每次打開彈出視窗都會重新讀取一次。
+
+- 若系統回報需要核准，開關右側會出現「前往系統設定」，可直接跳到「系統設定 > 一般 > 登入項目」核准 AIBar；核准後才會生效。
+- 若系統找不到此登入項目，會提示重新啟動 AIBar 後再試。
+- 開啟或關閉失敗時，開關下方會顯示系統回報的原因。
+
 ## 從原始碼建置
 
 ```sh
@@ -49,6 +68,8 @@ scripts/build_app.sh
 ```text
 dist/AIBar.app
 ```
+
+建置腳本最後會對 `dist/AIBar.app` 做 ad-hoc 簽章（`codesign --force --sign -`），並用 `codesign --verify --deep --strict` 驗證簽章結果。
 
 ## 資料來源與同步
 
