@@ -31,7 +31,7 @@ A macOS menu bar app for checking local Codex usage and multiple Claude Code acc
 
 從彈出視窗右下角的人像按鈕開啟「帳號設定」來管理要監看的 Claude 帳號。
 
-- **監看中**：預設 Claude Code 帳號會自動出現，標示為「自動」。
+- **監看中**：預設 Claude Code 帳號會自動出現並自動查詢額度，標示為「自動」；不需要時可按 `✕` 移除，AIBar 會記住這個選擇。
 - **加入其他帳號**：AIBar 會列出這台 Mac 上其他已登入 Claude Code 的帳號，按 `+` 即可加入。
 - **登入新帳號**：開啟終端機與瀏覽器，用獨立設定資料夾登入新的 Claude Code 帳號。
 - **選擇資料夾**：手動指定放在非慣例位置的 `CLAUDE_CONFIG_DIR`。
@@ -53,7 +53,7 @@ dist/AIBar.app
 ## 資料來源與同步
 
 - Codex CLI / ChatGPT desktop app：讀取 `$CODEX_HOME/sessions/**/*.jsonl`（預設 `~/.codex/sessions/**/*.jsonl`）裡的 `token_count` 事件與 rate-limit metadata。AIBar 會以 `100 - used_percent` 顯示剩餘額度。
-- Claude Code 預設帳號：可透過 Claude Code `statusLine` hook 寫出的 `~/.ai-usage/claude-status/*.json` 取得官方剩餘額度。
+- Claude Code 預設帳號：只要 macOS Keychain 裡有登入憑證，AIBar 就會自動向 Claude 官方查詢剩餘額度，不需任何設定。若同時有 `statusLine` hook 寫出的 `~/.ai-usage/claude-status/*.json`，也會一併採用。
 - Claude Code 額外帳號：透過「帳號設定」加入後，AIBar 會使用該帳號在 macOS Keychain 裡的 Claude Code 登入憑證向 Claude 官方查詢剩餘額度。
 - Claude 本機備援：若尚未取得官方額度，AIBar 仍可讀取 `~/.claude/projects/**/*.jsonl` 裡的 token usage，但不會用它推估官方剩餘百分比。
 
@@ -69,13 +69,17 @@ AIBar 每 60 秒自動重讀一次本機資料；打開彈出視窗或按 Reload
 
 AIBar 只會把 Claude Code 官方回傳的額度顯示成剩餘百分比。若目前沒有可用的官方額度資料，畫面會顯示 `未同步`。
 
-一般情況下，只要預設 Claude Code 帳號已安裝 statusline hook，並且該帳號有新的 Claude Code 回覆，AIBar 就能讀到最新官方額度。若 Claude Code 暫時沒有產生新快照，AIBar 會保留最後一次成功同步的數字，並在畫面上標示同步狀態。
+預設帳號只要在這台 Mac 上登入過 Claude Code，AIBar 就會直接向官方查詢額度，因此用 Claude 桌面版或網頁版也會持續更新，不需要開著 Claude Code CLI。若不想讓 AIBar 查詢預設帳號，可在「帳號設定」把該筆移除；這個選擇會記錄在 `~/.ai-usage/claude-default-optout`，不會在下次重整時自動加回，之後想恢復再從「加入其他帳號」按 `+` 即可。
+
+`statusLine` hook 屬於選用的補充來源，它額外提供 context window 與 session 花費等資訊，但只在互動式 Claude Code TUI 裡才會產生快照，因此不裝也不影響額度更新。
+
+官方 usage API 有限流保護。遇到 HTTP 429 時，AIBar 會遵守回應的 `Retry-After`（實測可達約 1 小時）暫停查詢，期間保留最後一次成功同步的值並標示「限流」，避免在懲罰時間內重試而讓限流一直延續。
 
 透過「加入監看」加入的 Claude 帳號，AIBar 會用該帳號的 Claude Code 登入憑證查詢官方額度。若查詢暫時失敗，AIBar 會顯示上次成功同步的值與提示，不會用其他來源補上看似精準但不可靠的百分比。
 
 ## 進階：預設帳號 statusline hook
 
-若要讓 AIBar 自動讀取預設 Claude Code 帳號的官方額度，可安裝 statusline hook：
+額度更新不需要這個 hook。若想額外取得 context window 與 session 花費等資訊，可安裝 statusline hook：
 
 ```sh
 scripts/install_claude_statusline.sh
