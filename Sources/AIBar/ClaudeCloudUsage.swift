@@ -165,6 +165,8 @@ enum ClaudeCloudError: Error {
     case tokenExpiredNoRefresh
     case refreshFailed(String)
     case httpError(Int, String)
+    /// HTTP 429. Carries the server's `Retry-After` (seconds) when it sent one.
+    case rateLimited(retryAfter: TimeInterval?)
     case malformedResponse
     case network(String)
 
@@ -178,8 +180,9 @@ enum ClaudeCloudError: Error {
             return "access token 已過期且無法刷新"
         case .refreshFailed(let detail):
             return "token 刷新失敗:\(detail)"
+        case .rateLimited:
+            return "官方 API 暫時限流,稍後自動重試"
         case .httpError(let code, _):
-            if code == 429 { return "官方 API 暫時限流,稍後自動重試" }
             if code == 401 { return "授權失效,請重新登入該帳號" }
             return "usage API 回應 HTTP \(code)"
         case .malformedResponse:
@@ -207,10 +210,14 @@ struct ClaudeCloudClient {
     /// the API, which is what keeps the endpoint from returning HTTP 429. The cache
     /// also doubles as a last-known-value fallback when a fetch fails.
     static let pollInterval: TimeInterval = 120
-    /// After the endpoint rate-limits an account (HTTP 429), hold off on further API
-    /// calls for this long so the periodic refresh does not keep hammering it every
-    /// 60s. Until then the last synced value stays visible with a "限流" note.
+    /// Fallback hold-off after an HTTP 429 that carries no usable `Retry-After`.
+    /// When the header is present it wins: the endpoint has been observed asking
+    /// for ~3600s, so honouring it matters — retrying on a fixed 300s timer inside
+    /// a one-hour penalty just keeps the account rate-limited.
     static let backoffInterval: TimeInterval = 300
+    /// Ceiling on a server-supplied `Retry-After`, so a pathological value cannot
+    /// wedge an account until the app restarts.
+    static let maxBackoffInterval: TimeInterval = 3 * 60 * 60
 
     /// The OAuth client id used for token refresh. Mirrors the CLI: an explicit
     /// `CLAUDE_CODE_OAUTH_CLIENT_ID` wins, otherwise the production client id.
@@ -243,8 +250,13 @@ struct ClaudeCloudClient {
 
         // This account was recently rate-limited: hold off on hitting the API until
         // the backoff expires, and keep showing the last synced value meanwhile.
-        if let cached, let until = cached.backoffUntil, now < until {
-            return build(cached.json, capturedAt: cached.capturedAt, note: staleNote(for: .httpError(429, "")))
+        // Checked before the Keychain read so the hold-off also applies when there
+        // is no cached snapshot to show yet.
+        if let until = readBackoffUntil(service: service), now < until {
+            if let cached {
+                return build(cached.json, capturedAt: cached.capturedAt, note: staleNote(for: .rateLimited(retryAfter: nil)))
+            }
+            throw ClaudeCloudError.rateLimited(retryAfter: until.timeIntervalSince(now))
         }
 
         guard
@@ -280,8 +292,8 @@ struct ClaudeCloudClient {
             writeCache(service: service, json: usageJSON)
             return build(usageJSON, capturedAt: now, note: nil)
         } catch let error as ClaudeCloudError {
-            if case .httpError(429, _) = error {
-                markBackoff(service: service)
+            if case .rateLimited(let retryAfter) = error {
+                markBackoff(service: service, retryAfter: retryAfter)
             }
             if let cached {
                 return build(cached.json, capturedAt: cached.capturedAt, note: staleNote(for: error))
@@ -332,7 +344,7 @@ struct ClaudeCloudClient {
     }
 
     private func staleNote(for error: ClaudeCloudError) -> String {
-        if case .httpError(429, _) = error {
+        if case .rateLimited = error {
             return "官方 API 暫時限流,顯示上次同步值"
         }
         return "暫時無法更新,顯示上次同步值"
@@ -372,17 +384,44 @@ struct ClaudeCloudClient {
         try? data.write(to: cacheURL(service: service), options: .atomic)
     }
 
-    /// Records a rate-limit backoff into the existing cache file, preserving the last
-    /// successful snapshot (captured_at / usage) so the displayed value and its sync
-    /// time stay intact while API calls are paused.
-    private func markBackoff(service: String) {
+    /// Reads just the backoff deadline, independently of whether a usable snapshot
+    /// is cached alongside it.
+    private func readBackoffUntil(service: String) -> Date? {
         guard
             let data = try? Data(contentsOf: cacheURL(service: service)),
-            var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+            let until = doubleValue(object["backoff_until"])
         else {
-            return
+            return nil
         }
-        object["backoff_until"] = now.timeIntervalSince1970 + Self.backoffInterval
+        return Date(timeIntervalSince1970: until)
+    }
+
+    /// Records a rate-limit backoff, preserving any last successful snapshot
+    /// (captured_at / usage) so the displayed value and its sync time stay intact
+    /// while API calls are paused.
+    ///
+    /// `retryAfter` is the server's own `Retry-After` when it sent one; the endpoint
+    /// has been seen asking for ~3600s, far longer than `backoffInterval`. Honour it
+    /// rather than retrying inside the penalty window, which only renews the limit.
+    ///
+    /// The file is created when absent. It previously bailed out if there was
+    /// nothing to read, so an account that was rate-limited before it ever cached a
+    /// successful snapshot recorded no backoff at all — and kept hitting the API
+    /// every `pollInterval`, indefinitely sustaining its own 429.
+    private func markBackoff(service: String, retryAfter: TimeInterval?) {
+        let delay = min(max(retryAfter ?? Self.backoffInterval, Self.backoffInterval), Self.maxBackoffInterval)
+
+        var object: [String: Any] = [:]
+        if
+            let data = try? Data(contentsOf: cacheURL(service: service)),
+            let existing = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        {
+            object = existing
+        }
+        object["backoff_until"] = now.timeIntervalSince1970 + delay
+
+        try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
         guard let out = try? JSONSerialization.data(withJSONObject: object) else { return }
         try? out.write(to: cacheURL(service: service), options: .atomic)
     }
@@ -438,6 +477,9 @@ struct ClaudeCloudClient {
         let (data, response, error) = sendSynchronously(request)
         if let error { throw ClaudeCloudError.network(error.localizedDescription) }
         guard let response, let data else { throw ClaudeCloudError.malformedResponse }
+        if response.statusCode == 429 {
+            throw ClaudeCloudError.rateLimited(retryAfter: retryAfterSeconds(from: response))
+        }
         guard response.statusCode == 200 else {
             throw ClaudeCloudError.httpError(response.statusCode, snippet(data))
         }
@@ -536,6 +578,29 @@ struct ClaudeCloudClient {
             return (nil, nil, URLError(.timedOut))
         }
         return (outData, outResponse, outError)
+    }
+
+    /// Parses `Retry-After`, which may be a delay in seconds or an HTTP date.
+    private func retryAfterSeconds(from response: HTTPURLResponse) -> TimeInterval? {
+        guard
+            let raw = response.value(forHTTPHeaderField: "Retry-After")?
+                .trimmingCharacters(in: .whitespaces),
+            !raw.isEmpty
+        else {
+            return nil
+        }
+
+        if let seconds = Double(raw) {
+            return seconds > 0 ? seconds : nil
+        }
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "GMT")
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        guard let date = formatter.date(from: raw) else { return nil }
+        let delay = date.timeIntervalSince(now)
+        return delay > 0 ? delay : nil
     }
 
     private func snippet(_ data: Data) -> String {
