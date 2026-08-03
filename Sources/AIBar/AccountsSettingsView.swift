@@ -66,7 +66,18 @@ struct AccountsSettingsView: View {
                     subtitle: metadata(subscription: defaultAccount.subscriptionType, prefix: "預設"),
                     pathTooltip: "預設 ~/.claude"
                 ) {
-                    badge("自動")
+                    HStack(spacing: 6) {
+                        badge("自動")
+                        iconButton(
+                            systemName: "xmark.circle.fill",
+                            tint: AppColors.tertiary,
+                            help: "移除（不再自動監看預設帳號）"
+                        ) {
+                            store.remove(ClaudeAccountEntry(label: "", configDir: nil))
+                            onChange()
+                            scan()
+                        }
+                    }
                 }
             }
 
@@ -224,9 +235,11 @@ struct AccountsSettingsView: View {
 
     // MARK: - Derived data
 
-    /// The default `~/.claude` account, monitored automatically via statusline.
+    /// The default `~/.claude` account. Enrolled in live cloud polling automatically
+    /// (no `claude-accounts.json` entry needed) unless the user removed it.
     private var defaultAccount: DiscoveredClaudeAccount? {
-        discovered.first { $0.configDir == nil }
+        guard !store.defaultOptedOut else { return nil }
+        return discovered.first { $0.configDir == nil }
     }
 
     /// Extra (non-default) accounts the user has explicitly added.
@@ -236,8 +249,11 @@ struct AccountsSettingsView: View {
 
     private var addableAccounts: [DiscoveredClaudeAccount] {
         discovered.filter { account in
-            account.configDir != nil
-                && !store.accounts.contains { $0.id == ClaudeAccountEntry(label: "", configDir: account.configDir).id }
+            guard account.configDir != nil else {
+                // The default only shows here after the user opted out of it.
+                return store.defaultOptedOut
+            }
+            return !store.accounts.contains { $0.id == ClaudeAccountEntry(label: "", configDir: account.configDir).id }
         }
     }
 
@@ -278,8 +294,14 @@ struct AccountsSettingsView: View {
     }
 
     private func add(_ account: DiscoveredClaudeAccount) {
-        store.add(ClaudeAccountEntry(label: account.suggestedLabel, configDir: account.configDir))
+        if account.configDir == nil {
+            // Re-adding the default just clears the opt-out; it needs no file entry.
+            store.restoreDefault()
+        } else {
+            store.add(ClaudeAccountEntry(label: account.suggestedLabel, configDir: account.configDir))
+        }
         onChange()
+        scan()
     }
 
     /// Opens Terminal running the CLI login for a fresh, auto-named config dir, so a

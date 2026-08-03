@@ -22,6 +22,8 @@ struct ClaudeAccountsFile: Codable {
 @MainActor
 final class ClaudeAccountsStore: ObservableObject {
     @Published private(set) var accounts: [ClaudeAccountEntry] = []
+    /// Mirrors the opt-out marker so the settings UI re-renders when it changes.
+    @Published private(set) var defaultOptedOut: Bool = false
 
     static var fileURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -29,11 +31,29 @@ final class ClaudeAccountsStore: ObservableObject {
             .appendingPathComponent("claude-accounts.json")
     }
 
+    /// Marker recording that the user deliberately removed the auto-enrolled
+    /// default account. Kept in its own file because `claude-accounts.json` is
+    /// deleted once the list is empty, which would otherwise lose the choice and
+    /// let the default reappear on the next refresh.
+    nonisolated static func optOutURL(fileManager: FileManager = .default) -> URL {
+        fileManager.homeDirectoryForCurrentUser
+            .appendingPathComponent(".ai-usage", isDirectory: true)
+            .appendingPathComponent("claude-default-optout")
+    }
+
+    /// Whether the default `~/.claude` account should be left out of automatic
+    /// cloud polling. Read from the collector's background thread, hence
+    /// `nonisolated`.
+    nonisolated static func isDefaultOptedOut(fileManager: FileManager = .default) -> Bool {
+        fileManager.fileExists(atPath: optOutURL(fileManager: fileManager).path)
+    }
+
     init() {
         load()
     }
 
     func load() {
+        defaultOptedOut = Self.isDefaultOptedOut()
         guard
             let data = try? Data(contentsOf: Self.fileURL),
             let file = try? JSONDecoder().decode(ClaudeAccountsFile.self, from: data)
@@ -52,12 +72,42 @@ final class ClaudeAccountsStore: ObservableObject {
     func add(_ entry: ClaudeAccountEntry) {
         guard !accounts.contains(where: { $0.id == entry.id }) else { return }
         accounts.append(entry)
+        // Adding the default back is an explicit opt-in; clear any prior opt-out.
+        if entry.configDir == nil {
+            setDefaultOptedOut(false)
+        }
         save()
     }
 
     func remove(_ entry: ClaudeAccountEntry) {
         accounts.removeAll { $0.id == entry.id }
+        // The default account is auto-enrolled when absent, so removing it has to
+        // be remembered or the next refresh would silently add it back.
+        if entry.configDir == nil {
+            setDefaultOptedOut(true)
+        }
         save()
+    }
+
+    /// Re-includes the auto-enrolled default account after a prior removal.
+    func restoreDefault() {
+        accounts.removeAll { $0.configDir == nil }
+        setDefaultOptedOut(false)
+        save()
+    }
+
+    private func setDefaultOptedOut(_ optedOut: Bool) {
+        defaultOptedOut = optedOut
+        let url = Self.optOutURL()
+        if optedOut {
+            try? FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try? Data().write(to: url, options: .atomic)
+        } else {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     func rename(_ entry: ClaudeAccountEntry, to label: String) {
@@ -75,7 +125,8 @@ final class ClaudeAccountsStore: ObservableObject {
         guard let data = try? encoder.encode(ClaudeAccountsFile(accounts: accounts)) else { return }
 
         if accounts.isEmpty {
-            // Removing the file restores AIBar's default statusline-only behaviour.
+            // Drop the file entirely; the collector then falls back to auto-enrolling
+            // the default account, unless the opt-out marker says otherwise.
             try? FileManager.default.removeItem(at: Self.fileURL)
         } else {
             try? data.write(to: Self.fileURL, options: .atomic)

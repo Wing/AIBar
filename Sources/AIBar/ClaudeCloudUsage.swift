@@ -64,23 +64,77 @@ struct ClaudeCloudCollector {
         let url = homeURL()
             .appendingPathComponent(".ai-usage", isDirectory: true)
             .appendingPathComponent("claude-accounts.json")
-        guard
+
+        var configs: [ClaudeAccountConfig] = []
+        if
             let data = try? Data(contentsOf: url),
             let file = try? JSONDecoder().decode(ClaudeAccountsFile.self, from: data)
-        else {
-            return []
+        {
+            configs = file.accounts.enumerated().map { index, entry in
+                let configDir = entry.configDir.flatMap { $0.isEmpty ? nil : $0 }
+                let label = entry.label.isEmpty ? defaultLabel(configDir: configDir, index: index) : entry.label
+                return ClaudeAccountConfig(
+                    label: label,
+                    configDir: configDir,
+                    keychainServiceOverride: entry.keychainService.flatMap { $0.isEmpty ? nil : $0 },
+                    keychainAccountOverride: entry.account.flatMap { $0.isEmpty ? nil : $0 }
+                )
+            }
         }
 
-        return file.accounts.enumerated().map { index, entry in
-            let configDir = entry.configDir.flatMap { $0.isEmpty ? nil : $0 }
-            let label = entry.label.isEmpty ? defaultLabel(configDir: configDir, index: index) : entry.label
-            return ClaudeAccountConfig(
-                label: label,
-                configDir: configDir,
-                keychainServiceOverride: entry.keychainService.flatMap { $0.isEmpty ? nil : $0 },
-                keychainAccountOverride: entry.account.flatMap { $0.isEmpty ? nil : $0 }
-            )
+        if let implicit = implicitDefaultConfig(explicit: configs) {
+            configs.insert(implicit, at: 0)
         }
+        return configs
+    }
+
+    /// The default `~/.claude` account, when it is logged in but not listed in
+    /// `claude-accounts.json`.
+    ///
+    /// Without this, a machine that has never opened the Accounts settings has no
+    /// live Claude source at all: the cloud collector stays dormant and the only
+    /// remaining input is the statusline hook, which writes nothing unless Claude
+    /// Code is driven from its interactive TUI. Users on the desktop app or an SDK
+    /// host therefore saw a Claude card frozen on "尚未收到官方 limits" forever,
+    /// while Codex kept updating — `CodexLiveUsageClient` reads the signed-in
+    /// account with no configuration at all. This closes that asymmetry.
+    ///
+    /// Auto-enrolment is skipped once the user has opted out (see
+    /// `ClaudeAccountsStore.isDefaultOptedOut`), so removing the default account in
+    /// settings stays removed instead of reappearing on the next refresh.
+    private func implicitDefaultConfig(explicit: [ClaudeAccountConfig]) -> ClaudeAccountConfig? {
+        guard !explicit.contains(where: { $0.configDir == nil }) else { return nil }
+        guard !ClaudeAccountsStore.isDefaultOptedOut(fileManager: fileManager) else { return nil }
+        guard hasDefaultKeychainLogin() else { return nil }
+
+        // Prefer the account's real email; fall back to the generic "default".
+        let email = ClaudeCloudClient(now: now).cachedEmail(configDir: nil)
+        let label = (email?.isEmpty == false) ? email! : "default"
+        return ClaudeAccountConfig(
+            label: label,
+            configDir: nil,
+            keychainServiceOverride: nil,
+            keychainAccountOverride: nil
+        )
+    }
+
+    /// True when the default config dir carries a usable Claude login. Checked
+    /// before auto-enrolling so machines without Claude installed do not gain an
+    /// empty, permanently-failing card.
+    private func hasDefaultKeychainLogin() -> Bool {
+        guard
+            let blob = ClaudeKeychain.read(
+                service: ClaudeKeychain.serviceName(configDir: nil),
+                account: ClaudeKeychain.accountName()
+            ),
+            let root = (try? JSONSerialization.jsonObject(with: Data(blob.utf8))) as? [String: Any],
+            let oauth = root["claudeAiOauth"] as? [String: Any],
+            let token = oauth["accessToken"] as? String,
+            !token.isEmpty
+        else {
+            return false
+        }
+        return true
     }
 
     private func defaultLabel(configDir: String?, index: Int) -> String {
