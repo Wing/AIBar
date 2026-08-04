@@ -64,23 +64,77 @@ struct ClaudeCloudCollector {
         let url = homeURL()
             .appendingPathComponent(".ai-usage", isDirectory: true)
             .appendingPathComponent("claude-accounts.json")
-        guard
+
+        var configs: [ClaudeAccountConfig] = []
+        if
             let data = try? Data(contentsOf: url),
             let file = try? JSONDecoder().decode(ClaudeAccountsFile.self, from: data)
-        else {
-            return []
+        {
+            configs = file.accounts.enumerated().map { index, entry in
+                let configDir = entry.configDir.flatMap { $0.isEmpty ? nil : $0 }
+                let label = entry.label.isEmpty ? defaultLabel(configDir: configDir, index: index) : entry.label
+                return ClaudeAccountConfig(
+                    label: label,
+                    configDir: configDir,
+                    keychainServiceOverride: entry.keychainService.flatMap { $0.isEmpty ? nil : $0 },
+                    keychainAccountOverride: entry.account.flatMap { $0.isEmpty ? nil : $0 }
+                )
+            }
         }
 
-        return file.accounts.enumerated().map { index, entry in
-            let configDir = entry.configDir.flatMap { $0.isEmpty ? nil : $0 }
-            let label = entry.label.isEmpty ? defaultLabel(configDir: configDir, index: index) : entry.label
-            return ClaudeAccountConfig(
-                label: label,
-                configDir: configDir,
-                keychainServiceOverride: entry.keychainService.flatMap { $0.isEmpty ? nil : $0 },
-                keychainAccountOverride: entry.account.flatMap { $0.isEmpty ? nil : $0 }
-            )
+        if let implicit = implicitDefaultConfig(explicit: configs) {
+            configs.insert(implicit, at: 0)
         }
+        return configs
+    }
+
+    /// The default `~/.claude` account, when it is logged in but not listed in
+    /// `claude-accounts.json`.
+    ///
+    /// Without this, a machine that has never opened the Accounts settings has no
+    /// live Claude source at all: the cloud collector stays dormant and the only
+    /// remaining input is the statusline hook, which writes nothing unless Claude
+    /// Code is driven from its interactive TUI. Users on the desktop app or an SDK
+    /// host therefore saw a Claude card frozen on "尚未收到官方 limits" forever,
+    /// while Codex kept updating — `CodexLiveUsageClient` reads the signed-in
+    /// account with no configuration at all. This closes that asymmetry.
+    ///
+    /// Auto-enrolment is skipped once the user has opted out (see
+    /// `ClaudeAccountsStore.isDefaultOptedOut`), so removing the default account in
+    /// settings stays removed instead of reappearing on the next refresh.
+    private func implicitDefaultConfig(explicit: [ClaudeAccountConfig]) -> ClaudeAccountConfig? {
+        guard !explicit.contains(where: { $0.configDir == nil }) else { return nil }
+        guard !ClaudeAccountsStore.isDefaultOptedOut(fileManager: fileManager) else { return nil }
+        guard hasDefaultKeychainLogin() else { return nil }
+
+        // Prefer the account's real email; fall back to the generic "default".
+        let email = ClaudeCloudClient(now: now).cachedEmail(configDir: nil)
+        let label = (email?.isEmpty == false) ? email! : "default"
+        return ClaudeAccountConfig(
+            label: label,
+            configDir: nil,
+            keychainServiceOverride: nil,
+            keychainAccountOverride: nil
+        )
+    }
+
+    /// True when the default config dir carries a usable Claude login. Checked
+    /// before auto-enrolling so machines without Claude installed do not gain an
+    /// empty, permanently-failing card.
+    private func hasDefaultKeychainLogin() -> Bool {
+        guard
+            let blob = ClaudeKeychain.read(
+                service: ClaudeKeychain.serviceName(configDir: nil),
+                account: ClaudeKeychain.accountName()
+            ),
+            let root = (try? JSONSerialization.jsonObject(with: Data(blob.utf8))) as? [String: Any],
+            let oauth = root["claudeAiOauth"] as? [String: Any],
+            let token = oauth["accessToken"] as? String,
+            !token.isEmpty
+        else {
+            return false
+        }
+        return true
     }
 
     private func defaultLabel(configDir: String?, index: Int) -> String {
@@ -111,6 +165,8 @@ enum ClaudeCloudError: Error {
     case tokenExpiredNoRefresh
     case refreshFailed(String)
     case httpError(Int, String)
+    /// HTTP 429. Carries the server's `Retry-After` (seconds) when it sent one.
+    case rateLimited(retryAfter: TimeInterval?)
     case malformedResponse
     case network(String)
 
@@ -124,8 +180,9 @@ enum ClaudeCloudError: Error {
             return "access token 已過期且無法刷新"
         case .refreshFailed(let detail):
             return "token 刷新失敗:\(detail)"
+        case .rateLimited:
+            return "官方 API 暫時限流,稍後自動重試"
         case .httpError(let code, _):
-            if code == 429 { return "官方 API 暫時限流,稍後自動重試" }
             if code == 401 { return "授權失效,請重新登入該帳號" }
             return "usage API 回應 HTTP \(code)"
         case .malformedResponse:
@@ -153,10 +210,14 @@ struct ClaudeCloudClient {
     /// the API, which is what keeps the endpoint from returning HTTP 429. The cache
     /// also doubles as a last-known-value fallback when a fetch fails.
     static let pollInterval: TimeInterval = 120
-    /// After the endpoint rate-limits an account (HTTP 429), hold off on further API
-    /// calls for this long so the periodic refresh does not keep hammering it every
-    /// 60s. Until then the last synced value stays visible with a "限流" note.
+    /// Fallback hold-off after an HTTP 429 that carries no usable `Retry-After`.
+    /// When the header is present it wins: the endpoint has been observed asking
+    /// for ~3600s, so honouring it matters — retrying on a fixed 300s timer inside
+    /// a one-hour penalty just keeps the account rate-limited.
     static let backoffInterval: TimeInterval = 300
+    /// Ceiling on a server-supplied `Retry-After`, so a pathological value cannot
+    /// wedge an account until the app restarts.
+    static let maxBackoffInterval: TimeInterval = 3 * 60 * 60
 
     /// The OAuth client id used for token refresh. Mirrors the CLI: an explicit
     /// `CLAUDE_CODE_OAUTH_CLIENT_ID` wins, otherwise the production client id.
@@ -189,8 +250,13 @@ struct ClaudeCloudClient {
 
         // This account was recently rate-limited: hold off on hitting the API until
         // the backoff expires, and keep showing the last synced value meanwhile.
-        if let cached, let until = cached.backoffUntil, now < until {
-            return build(cached.json, capturedAt: cached.capturedAt, note: staleNote(for: .httpError(429, "")))
+        // Checked before the Keychain read so the hold-off also applies when there
+        // is no cached snapshot to show yet.
+        if let until = readBackoffUntil(service: service), now < until {
+            if let cached {
+                return build(cached.json, capturedAt: cached.capturedAt, note: staleNote(for: .rateLimited(retryAfter: nil)))
+            }
+            throw ClaudeCloudError.rateLimited(retryAfter: until.timeIntervalSince(now))
         }
 
         guard
@@ -226,8 +292,8 @@ struct ClaudeCloudClient {
             writeCache(service: service, json: usageJSON)
             return build(usageJSON, capturedAt: now, note: nil)
         } catch let error as ClaudeCloudError {
-            if case .httpError(429, _) = error {
-                markBackoff(service: service)
+            if case .rateLimited(let retryAfter) = error {
+                markBackoff(service: service, retryAfter: retryAfter)
             }
             if let cached {
                 return build(cached.json, capturedAt: cached.capturedAt, note: staleNote(for: error))
@@ -278,7 +344,7 @@ struct ClaudeCloudClient {
     }
 
     private func staleNote(for error: ClaudeCloudError) -> String {
-        if case .httpError(429, _) = error {
+        if case .rateLimited = error {
             return "官方 API 暫時限流,顯示上次同步值"
         }
         return "暫時無法更新,顯示上次同步值"
@@ -318,17 +384,44 @@ struct ClaudeCloudClient {
         try? data.write(to: cacheURL(service: service), options: .atomic)
     }
 
-    /// Records a rate-limit backoff into the existing cache file, preserving the last
-    /// successful snapshot (captured_at / usage) so the displayed value and its sync
-    /// time stay intact while API calls are paused.
-    private func markBackoff(service: String) {
+    /// Reads just the backoff deadline, independently of whether a usable snapshot
+    /// is cached alongside it.
+    private func readBackoffUntil(service: String) -> Date? {
         guard
             let data = try? Data(contentsOf: cacheURL(service: service)),
-            var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+            let until = doubleValue(object["backoff_until"])
         else {
-            return
+            return nil
         }
-        object["backoff_until"] = now.timeIntervalSince1970 + Self.backoffInterval
+        return Date(timeIntervalSince1970: until)
+    }
+
+    /// Records a rate-limit backoff, preserving any last successful snapshot
+    /// (captured_at / usage) so the displayed value and its sync time stay intact
+    /// while API calls are paused.
+    ///
+    /// `retryAfter` is the server's own `Retry-After` when it sent one; the endpoint
+    /// has been seen asking for ~3600s, far longer than `backoffInterval`. Honour it
+    /// rather than retrying inside the penalty window, which only renews the limit.
+    ///
+    /// The file is created when absent. It previously bailed out if there was
+    /// nothing to read, so an account that was rate-limited before it ever cached a
+    /// successful snapshot recorded no backoff at all — and kept hitting the API
+    /// every `pollInterval`, indefinitely sustaining its own 429.
+    private func markBackoff(service: String, retryAfter: TimeInterval?) {
+        let delay = min(max(retryAfter ?? Self.backoffInterval, Self.backoffInterval), Self.maxBackoffInterval)
+
+        var object: [String: Any] = [:]
+        if
+            let data = try? Data(contentsOf: cacheURL(service: service)),
+            let existing = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        {
+            object = existing
+        }
+        object["backoff_until"] = now.timeIntervalSince1970 + delay
+
+        try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
         guard let out = try? JSONSerialization.data(withJSONObject: object) else { return }
         try? out.write(to: cacheURL(service: service), options: .atomic)
     }
@@ -384,6 +477,9 @@ struct ClaudeCloudClient {
         let (data, response, error) = sendSynchronously(request)
         if let error { throw ClaudeCloudError.network(error.localizedDescription) }
         guard let response, let data else { throw ClaudeCloudError.malformedResponse }
+        if response.statusCode == 429 {
+            throw ClaudeCloudError.rateLimited(retryAfter: retryAfterSeconds(from: response))
+        }
         guard response.statusCode == 200 else {
             throw ClaudeCloudError.httpError(response.statusCode, snippet(data))
         }
@@ -482,6 +578,29 @@ struct ClaudeCloudClient {
             return (nil, nil, URLError(.timedOut))
         }
         return (outData, outResponse, outError)
+    }
+
+    /// Parses `Retry-After`, which may be a delay in seconds or an HTTP date.
+    private func retryAfterSeconds(from response: HTTPURLResponse) -> TimeInterval? {
+        guard
+            let raw = response.value(forHTTPHeaderField: "Retry-After")?
+                .trimmingCharacters(in: .whitespaces),
+            !raw.isEmpty
+        else {
+            return nil
+        }
+
+        if let seconds = Double(raw) {
+            return seconds > 0 ? seconds : nil
+        }
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "GMT")
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        guard let date = formatter.date(from: raw) else { return nil }
+        let delay = date.timeIntervalSince(now)
+        return delay > 0 ? delay : nil
     }
 
     private func snippet(_ data: Data) -> String {
