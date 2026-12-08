@@ -9,6 +9,7 @@ private struct CodexRateLimitSnapshot {
 }
 
 struct UsageCollector {
+    private static let codexLocalSnapshotMaxAge: TimeInterval = 15 * 60
     private let fileManager: FileManager
     private let calendar: Calendar
     private let now: Date
@@ -32,34 +33,84 @@ struct UsageCollector {
     }
 
     func collect() -> UsageSnapshot {
+        let codex = collectCodex().usage
+        var snapshot = collectClaude()
+        snapshot.codex = codex
+        snapshot.antigravityAccounts = AntigravityUsage(fileManager: fileManager).collect(persist: false)
+        return snapshot
+    }
+
+    func collectCodex(previousLive: ProviderUsage? = nil) -> (usage: ProviderUsage, isLive: Bool) {
+        let windows = TimeWindows(calendar: calendar, now: now)
+        var codex = collectCodex(windows: windows)
+        guard !Task.isCancelled else { return (codex, false) }
+
+        let client = CodexLiveUsageClient(fileManager: fileManager, now: now, environment: environment)
+        var live = client.fetch()
+        var failureNote = "Codex 即時額度無法取得"
+        guard !Task.isCancelled else { return (codex, false) }
+        if live == nil {
+            do {
+                let home = CodexCredentialStore.homeURL(environment: environment, userHome: homeURL())
+                live = try CodexQuotaClient(credentials: CodexCredentialStore(home: home), now: now).fetch()
+            } catch let error as CodexQuotaError {
+                failureNote = error.userMessage
+            } catch {
+                failureNote = "暫時無法讀取 Codex 即時額度"
+            }
+        }
+
+        let completedAt = Date()
+        if let live {
+            let primary = live.primary?.validCodexQuota(at: completedAt)
+            let secondary = live.secondary?.validCodexQuota(at: completedAt)
+            if primary != nil || secondary != nil {
+                codex.primaryLimit = primary
+                codex.secondaryLimit = secondary
+                codex.rateLimitCapturedAt = completedAt
+                codex.planType = live.planType ?? codex.planType
+                codex.accountName = live.accountEmail
+                codex.note = "使用這台 Mac 既有的 Codex 登入狀態查詢即時額度。"
+                    + (live.accountEmail.map { "帳號：\($0)" } ?? "")
+                return (codex, true)
+            }
+        }
+
+        if codex.retainCodexQuota(from: previousLive, at: completedAt, reason: failureNote) {
+            return (codex, false)
+        }
+
+        codex.note = failureNote
+        if let capturedAt = codex.rateLimitCapturedAt {
+            let lastUpdated = DateFormatters.reset.string(from: capturedAt)
+            if completedAt.timeIntervalSince(capturedAt) > Self.codexLocalSnapshotMaxAge {
+                codex.primaryLimit = nil
+                codex.secondaryLimit = nil
+                codex.note = "\(failureNote)；本機快照最後更新於 \(lastUpdated)，已停止顯示舊百分比。"
+            } else {
+                codex.primaryLimit = codex.primaryLimit?.validCodexQuota(at: completedAt)
+                codex.secondaryLimit = codex.secondaryLimit?.validCodexQuota(at: completedAt)
+                if codex.primaryLimit != nil || codex.secondaryLimit != nil {
+                    codex.note = "\(failureNote)；目前顯示 \(lastUpdated) 的本機快照。"
+                }
+            }
+        }
+        return (codex, false)
+    }
+
+    func collectClaude() -> UsageSnapshot {
         var snapshot = UsageSnapshot(capturedAt: now)
         let windows = TimeWindows(calendar: calendar, now: now)
 
         do {
-            var codex = try collectCodex(windows: windows)
-            if let live = CodexLiveUsageClient(
-                fileManager: fileManager,
-                now: now,
-                environment: environment
-            ).fetch() {
-                codex.primaryLimit = live.primary
-                codex.secondaryLimit = live.secondary
-                codex.planType = live.planType ?? codex.planType
-                if codex.primaryLimit != nil || codex.secondaryLimit != nil {
-                    codex.note = nil
-                }
-            }
-            snapshot.codex = codex
-        } catch {
-            snapshot.errors.append("Codex: \(error.localizedDescription)")
-        }
-
-        do {
-            let currentClaudeAuthState = currentClaudeAuthState()
-            let localClaude = try collectClaudeLocal(windows: windows, currentAuthState: currentClaudeAuthState)
+            // ~/.claude.json describes the *default* account only; every other config
+            // dir carries its own. Resolve them separately so a non-default account is
+            // never judged against the default account's login.
+            let defaultAuthState = currentClaudeAuthState(configDir: nil)
+            let localClaude = try collectClaudeLocal(windows: windows, currentAuthState: defaultAuthState)
             let statuslineAccounts = collectClaudeStatuslineAccounts(
                 localFallback: localClaude,
-                currentAuthState: currentClaudeAuthState
+                authStates: claudeAuthStates(defaultAuthState: defaultAuthState)
             )
             let cloud = ClaudeCloudCollector(fileManager: fileManager, now: now).collect(localFallback: localClaude)
             // Per-account cloud issues (rate limits, transient failures) surface as a
@@ -93,11 +144,12 @@ struct UsageCollector {
         return snapshot
     }
 
-    private func collectCodex(windows: TimeWindows) throws -> ProviderUsage {
+    private func collectCodex(windows: TimeWindows) -> ProviderUsage {
         let roots = codexSessionRoots()
         var checkedRoots: [URL] = []
 
         for root in roots {
+            if Task.isCancelled { break }
             checkedRoots.append(root)
             let usage = collectCodex(windows: windows, root: root)
             if usage.events > 0 {
@@ -118,7 +170,9 @@ struct UsageCollector {
         var latestPlanEventAt: [String: Date] = [:]
 
         for file in files {
+            if Task.isCancelled { return usage }
             for line in linesContainingAny([Self.tokenCountMarker], in: file) {
+                if Task.isCancelled { return usage }
                 guard
                     let object = parseJSONObject(line),
                     let payload = object["payload"] as? [String: Any],
@@ -176,6 +230,7 @@ struct UsageCollector {
             return usage
         }
 
+        usage.rateLimitCapturedAt = latestLimitSnapshot.timestamp
         usage.planType = latestLimitSnapshot.planType
         let recentOlderPlans = recentOlderCodexPlans(
             latestPlanEventAt: latestPlanEventAt,
@@ -345,7 +400,10 @@ struct UsageCollector {
         for account in cloud {
             let key = mergeKey(account.claudeMergeKey ?? account.accountName)
             if let existing = chosen[key] {
-                if account.hasOfficialLimits {
+                // An expired login wins as well: the CLI in that dir reads the same
+                // login, so its statusline can only be a frozen snapshot, and the card
+                // has to offer the re-login.
+                if account.hasOfficialLimits || account.claudeRelogin != nil {
                     // Both sources describe this account. The cloud reading is the
                     // authoritative live quota — it is polled continuously (even while
                     // idle), whereas the statusline snapshot freezes between Claude Code
@@ -401,9 +459,29 @@ struct UsageCollector {
         return usage
     }
 
+    /// Current login identity per statusline account key. A statusline snapshot has to
+    /// be compared against whoever its *own* config dir holds now: comparing every
+    /// account against ~/.claude.json marked every non-default account as stale.
+    private func claudeAuthStates(defaultAuthState: ClaudeAuthState?) -> [String: ClaudeAuthState] {
+        var states: [String: ClaudeAuthState] = [:]
+        if let defaultAuthState {
+            states["default"] = defaultAuthState
+        }
+        for config in ClaudeCloudCollector(fileManager: fileManager, now: now).accountConfigs() {
+            guard
+                let configDir = config.configDir,
+                let state = currentClaudeAuthState(configDir: configDir)
+            else {
+                continue
+            }
+            states[mergeKey(ClaudeCloudClient.statuslineName(configDir: configDir))] = state
+        }
+        return states
+    }
+
     private func collectClaudeStatuslineAccounts(
         localFallback: ProviderUsage,
-        currentAuthState: ClaudeAuthState?
+        authStates: [String: ClaudeAuthState]
     ) -> [ProviderUsage] {
         let root = homeURL()
             .appendingPathComponent(".ai-usage", isDirectory: true)
@@ -421,6 +499,7 @@ struct UsageCollector {
 
         var accounts: [ProviderUsage] = []
         for case let file as URL in enumerator {
+            if Task.isCancelled { break }
             guard file.pathExtension == "json" else { continue }
             guard let object = readJSONObject(from: file) else { continue }
 
@@ -438,7 +517,7 @@ struct UsageCollector {
                 snapshot: object,
                 accountName: accountName,
                 capturedAt: usage.statuslineCapturedAt,
-                currentAuthState: currentAuthState
+                currentAuthState: authStates[mergeKey(accountName)]
             )
 
             if let model = object["model"] as? [String: Any] {
@@ -613,8 +692,12 @@ struct UsageCollector {
         return reset
     }
 
-    private func currentClaudeAuthState() -> ClaudeAuthState? {
-        let configFile = homeURL().appendingPathComponent(".claude.json")
+    /// Reads the account currently logged into a config dir. Claude Code keeps that
+    /// record inside the dir itself; only the default account's sits at ~/.claude.json.
+    private func currentClaudeAuthState(configDir: String?) -> ClaudeAuthState? {
+        let configFile = configDir.map {
+            URL(fileURLWithPath: $0, isDirectory: true).appendingPathComponent(".claude.json")
+        } ?? homeURL().appendingPathComponent(".claude.json")
         guard
             let object = readJSONObject(from: configFile),
             let oauth = object["oauthAccount"] as? [String: Any]
@@ -706,6 +789,7 @@ struct UsageCollector {
             var lineStart = 0
             var i = 0
             while i <= count {
+                if i.isMultiple(of: 65_536), Task.isCancelled { break }
                 if i == count || bytes[i] == 0x0A {
                     if i > lineStart,
                        Self.lineContainsAnyMarker(bytes, from: lineStart, to: i, markers: markers) {

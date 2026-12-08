@@ -5,15 +5,21 @@ import UniformTypeIdentifiers
 struct UsagePopover: View {
     @ObservedObject var store: UsageStore
     @ObservedObject private var launchAtLogin: LaunchAtLoginController
-    var onManageAccounts: () -> Void = {}
+    var onManageAccounts: (ProviderKind?) -> Void = { _ in }
+    let onQuit: () -> Void
     @State private var draggedKey: String?
 
     private let providerRowSpacing = UsageStore.providerRowSpacing
 
-    init(store: UsageStore, onManageAccounts: @escaping () -> Void = {}) {
+    init(
+        store: UsageStore,
+        onManageAccounts: @escaping (ProviderKind?) -> Void = { _ in },
+        onQuit: @escaping () -> Void
+    ) {
         self.store = store
         self.launchAtLogin = store.launchAtLogin
         self.onManageAccounts = onManageAccounts
+        self.onQuit = onQuit
     }
 
     var body: some View {
@@ -42,6 +48,10 @@ struct UsagePopover: View {
                     .frame(height: providerListHeight)
 
                     displayControls
+
+                    if store.showsAntigravityCLIActions {
+                        antigravityCLIActions
+                    }
 
                     footer
 
@@ -187,6 +197,20 @@ struct UsagePopover: View {
         )
     }
 
+    private var antigravityCLIActions: some View {
+        HStack {
+            Button {
+                onManageAccounts(.antigravity)
+            } label: {
+                Label("Antigravity CLI 帳號", systemImage: "terminal")
+            }
+            .buttonStyle(.link)
+            .controlSize(.small)
+            Spacer()
+        }
+        .frame(height: 25)
+    }
+
     private var footer: some View {
         HStack(spacing: 9) {
             Button {
@@ -222,18 +246,16 @@ struct UsagePopover: View {
                 .help("AIBar 版本與建置編號")
 
             Button {
-                onManageAccounts()
+                onManageAccounts(nil)
             } label: {
                 Image(systemName: "person.2.badge.plus")
                     .font(.system(size: 15, weight: .semibold))
                     .frame(width: 28, height: 28)
             }
             .buttonStyle(.plain)
-            .help("管理 Claude 帳號")
+            .help("帳號設定")
 
-            Button {
-                NSApplication.shared.terminate(nil)
-            } label: {
+            Button(action: onQuit) {
                 Image(systemName: "power")
                     .font(.system(size: 15, weight: .semibold))
                     .frame(width: 28, height: 28)
@@ -277,11 +299,16 @@ struct UsagePopover: View {
 
     @ViewBuilder
     private func providerCard(for provider: ProviderUsage) -> some View {
+        let accent: Color = switch provider.kind {
+        case .codex: AppColors.codexAccent
+        case .claude: AppColors.claudeAccent
+        case .antigravity: AppColors.antigravityAccent
+        }
         let card = ProviderCard(
             usage: provider,
-            accent: provider.kind == .codex ? AppColors.codexAccent : AppColors.claudeAccent,
+            accent: accent,
             showsDragHandle: canReorderProviders,
-            showsAccountName: provider.kind == .claude && claudeAccountCount >= 2
+            showsAccountName: provider.kind == .antigravity || (provider.kind == .claude && claudeAccountCount >= 2)
         )
 
         if canReorderProviders {
@@ -295,7 +322,10 @@ struct UsagePopover: View {
                     delegate: ProviderReorderDropDelegate(
                         targetKey: provider.orderKey,
                         draggedKey: $draggedKey,
-                        currentOrder: { store.visibleProviders.map(\.orderKey) },
+                        currentOrder: {
+                            store.snapshot.orderedProviders(customOrder: store.preferences.providerOrder, mode: .all)
+                                .map(\.orderKey)
+                        },
                         preferences: store.preferences
                     )
                 )

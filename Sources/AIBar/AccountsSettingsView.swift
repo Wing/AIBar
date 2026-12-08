@@ -8,6 +8,9 @@ import SwiftUI
 struct AccountsSettingsView: View {
     @ObservedObject var store: ClaudeAccountsStore
     var onChange: () -> Void
+    /// Returns to the popover this pane was opened from. Without it the only way
+    /// out is the close button, which leaves nothing on screen to come back to.
+    var onBack: () -> Void = {}
 
     @State private var discovered: [DiscoveredClaudeAccount] = []
     @State private var isScanning = false
@@ -25,9 +28,12 @@ struct AccountsSettingsView: View {
             .ignoresSafeArea()
 
             VStack(alignment: .leading, spacing: 16) {
-                Text("Claude 帳號")
-                    .font(.system(size: 17, weight: .bold))
-                    .foregroundStyle(AppColors.ink)
+                VStack(alignment: .leading, spacing: 6) {
+                    backButton
+                    Text("Claude 帳號")
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundStyle(AppColors.ink)
+                }
 
                 section(header: "監看中") { monitoredCard }
 
@@ -54,6 +60,22 @@ struct AccountsSettingsView: View {
 
     // MARK: - Sections
 
+    private var backButton: some View {
+        Button(action: onBack) {
+            HStack(spacing: 3) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 11, weight: .bold))
+                Text("用量")
+                    .font(.system(size: 12, weight: .medium))
+            }
+            .foregroundStyle(AppColors.claudeAccent)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("回到用量面板")
+        .keyboardShortcut(.cancelAction)
+    }
+
     private var monitoredCard: some View {
         VStack(spacing: 0) {
             if defaultAccount == nil && configuredExtras.isEmpty {
@@ -63,7 +85,7 @@ struct AccountsSettingsView: View {
             if let defaultAccount {
                 accountRow(
                     title: defaultAccount.suggestedLabel,
-                    subtitle: metadata(subscription: defaultAccount.subscriptionType, prefix: "預設"),
+                    subtitle: metadata(subscription: defaultAccount.subscriptionType, folder: "預設"),
                     pathTooltip: "預設 ~/.claude"
                 ) {
                     HStack(spacing: 6) {
@@ -86,8 +108,11 @@ struct AccountsSettingsView: View {
                     rowDivider
                 }
                 accountRow(
-                    title: entry.label,
-                    subtitle: metadata(subscription: subscription(forConfigDir: entry.configDir), prefix: nil),
+                    title: displayName(for: entry),
+                    subtitle: metadata(
+                        subscription: subscription(forConfigDir: entry.configDir),
+                        folder: folderName(entry.configDir)
+                    ),
                     pathTooltip: entry.configDir
                 ) {
                     iconButton(systemName: "xmark.circle.fill", tint: AppColors.tertiary, help: "移除") {
@@ -106,7 +131,11 @@ struct AccountsSettingsView: View {
                 if index > 0 { rowDivider }
                 accountRow(
                     title: account.suggestedLabel,
-                    subtitle: metadata(subscription: account.subscriptionType, prefix: nil),
+                    subtitle: metadata(
+                        subscription: account.subscriptionType,
+                        folder: folderName(account.configDir),
+                        hint: duplicateHint(for: account)
+                    ),
                     pathTooltip: account.configDir
                 ) {
                     iconButton(systemName: "plus.circle.fill", tint: AppColors.claudeAccent, help: "加入監看") {
@@ -257,12 +286,55 @@ struct AccountsSettingsView: View {
         }
     }
 
-    private func subscription(forConfigDir configDir: String?) -> String? {
-        discovered.first { $0.configDir == configDir }?.subscriptionType
+    /// Entries store `~/…` while discovery reports absolute paths, so match on expanded.
+    private func discovered(forConfigDir configDir: String?) -> DiscoveredClaudeAccount? {
+        let resolved = ClaudeConfigPath.resolve(configDir)
+        return discovered.first { $0.configDir == resolved }
     }
 
-    private func metadata(subscription: String?, prefix: String?) -> String {
-        [prefix, subscription?.isEmpty == false ? subscription : nil]
+    private func subscription(forConfigDir configDir: String?) -> String? {
+        discovered(forConfigDir: configDir)?.subscriptionType
+    }
+
+    /// The account a dir is logged into *now* wins over the label captured when the
+    /// entry was added — a re-login into the same dir silently changes who it is, and
+    /// a stale label would name one account above another account's numbers. Falls
+    /// back to the stored label while the dir can't be read (offline, gone, logged out).
+    private func displayName(for entry: ClaudeAccountEntry) -> String {
+        guard let email = discovered(forConfigDir: entry.configDir)?.email, !email.isEmpty else {
+            return entry.label
+        }
+        return email
+    }
+
+    /// Which config dir a row stands for. Rows are titled by account, but what is
+    /// actually added or removed is a dir — and two dirs can hold the same account,
+    /// which left the picker looking like it was offering an account already listed.
+    private func folderName(_ configDir: String?) -> String {
+        guard let configDir, !configDir.isEmpty else { return "預設" }
+        return ClaudeConfigPath.store(configDir) ?? configDir
+    }
+
+    /// Adding a dir whose account is already watched is legitimate, but it produces a
+    /// second card identical to the first. Say so before it surprises anyone.
+    private func duplicateHint(for account: DiscoveredClaudeAccount) -> String? {
+        guard let email = account.email, !email.isEmpty else { return nil }
+        return monitoredEmails.contains(email) ? "已在監看中" : nil
+    }
+
+    private var monitoredEmails: Set<String> {
+        var emails: Set<String> = []
+        if let email = defaultAccount?.email, !email.isEmpty {
+            emails.insert(email)
+        }
+        for entry in configuredExtras {
+            emails.insert(displayName(for: entry))
+        }
+        return emails
+    }
+
+    private func metadata(subscription: String?, folder: String?, hint: String? = nil) -> String {
+        [folder, subscription?.isEmpty == false ? subscription : nil, hint]
             .compactMap { $0 }
             .joined(separator: " · ")
             .ifEmpty("已加入")
@@ -310,7 +382,7 @@ struct AccountsSettingsView: View {
     private func loginNewAccount() {
         let (name, path) = freshConfigDir()
         pendingLoginConfigDir = path
-        openTerminalLogin(configDirName: name)
+        ClaudeLoginLauncher.openNewAccountLogin(configDirName: name)
     }
 
     /// Picks a `.claude-accountN` dir that doesn't exist yet and isn't already used.
@@ -325,33 +397,6 @@ struct AccountsSettingsView: View {
             }
             index += 1
         }
-    }
-
-    private func openTerminalLogin(configDirName: String) {
-        // Write a .command script and open it: opening a document launches Terminal
-        // without AIBar needing the Automation ("control Terminal") permission that
-        // AppleScript would require. `claude` in a fresh config dir starts the
-        // browser OAuth login flow.
-        let script = """
-        #!/bin/bash
-        echo "———————————————————————————————————————————"
-        echo " 用你要新增的 Claude 帳號在瀏覽器登入。"
-        echo " 登入完成後,關閉這個視窗、切回 AIBar —"
-        echo " 新帳號會用它的 Email 自動加入監看。"
-        echo "———————————————————————————————————————————"
-        CLAUDE_CONFIG_DIR="$HOME/\(configDirName)" claude
-        """
-        let directory = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".ai-usage", isDirectory: true)
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let file = directory.appendingPathComponent("login-\(configDirName).command")
-        do {
-            try script.write(to: file, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
-        } catch {
-            return
-        }
-        NSWorkspace.shared.open(file)
     }
 
     private func pickFolder() {

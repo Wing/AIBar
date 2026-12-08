@@ -14,19 +14,18 @@ struct ProviderCard: View {
     /// Drives the card's background/border tint. Prefer a live window; an expired
     /// window carries a stale pre-reset value that shouldn't recolour the card.
     private var displayedRemaining: Double? {
+        if usage.kind == .antigravity { return usage.antigravityRemaining() }
         if let primary = usage.primaryLimit, !primary.isExpired { return primary.remainingPercent }
         if let secondary = usage.secondaryLimit, !secondary.isExpired { return secondary.remainingPercent }
         return primaryRemaining ?? secondaryRemaining
     }
 
-    /// Base card fits the header + two overall meter rows. Each per-model scoped
-    /// row (e.g. Fable) adds one more meter row; kept in sync with the popover's
-    /// height math via the shared helper.
     private var cardHeight: CGFloat {
-        UsageStore.cardHeight(scopedCount: usage.scopedLimits.count)
+        UsageStore.cardHeight(for: usage)
     }
 
     private var cardTitle: String {
+        if usage.isUnnamedAntigravityCLI { return usage.displayTitle }
         if showsAccountName, let accountName = usage.accountName, !accountName.isEmpty, accountName != "default" {
             return accountName
         }
@@ -37,7 +36,12 @@ struct ProviderCard: View {
         VStack(alignment: .leading, spacing: 9) {
             header
 
-            if usage.kind != .codex || usage.primaryLimit != nil {
+            if let relogin = usage.claudeRelogin {
+                ReloginRow(target: relogin, accent: accent)
+            }
+
+            if usage.kind != .antigravity, usage.claudeRelogin == nil,
+               usage.kind != .codex || usage.primaryLimit != nil {
                 MeterRow(
                     label: limitLabel(for: usage.primaryLimit, fallback: "5 小時"),
                     remaining: primaryRemaining,
@@ -48,7 +52,8 @@ struct ProviderCard: View {
                 )
             }
 
-            if usage.kind != .codex || usage.secondaryLimit != nil {
+            if usage.kind != .antigravity, usage.claudeRelogin == nil,
+               usage.kind != .codex || usage.secondaryLimit != nil {
                 MeterRow(
                     label: limitLabel(for: usage.secondaryLimit, fallback: "一週"),
                     remaining: secondaryRemaining,
@@ -59,8 +64,17 @@ struct ProviderCard: View {
                 )
             }
 
-            // Per-model weekly windows (e.g. Fable) shown below the overall limits,
-            // mirroring the official dashboard's "All models" / "Fable" split.
+            if usage.kind != .claude && !usage.hasOfficialLimits {
+                MeterRow(
+                    label: usage.kind == .codex ? "一週" : "額度",
+                    remaining: nil,
+                    resetAt: nil,
+                    isExpired: false,
+                    accent: accent,
+                    unavailableText: "未同步"
+                )
+            }
+
             ForEach(Array(usage.scopedLimits.enumerated()), id: \.offset) { _, scoped in
                 MeterRow(
                     label: scoped.label,
@@ -68,7 +82,8 @@ struct ProviderCard: View {
                     resetAt: scoped.window.resetsAt,
                     isExpired: scoped.window.isExpired,
                     accent: accent,
-                    unavailableText: unavailableText
+                    unavailableText: unavailableText,
+                    labelWidth: usage.kind == .antigravity ? 128 : 42
                 )
             }
         }
@@ -121,6 +136,18 @@ struct ProviderCard: View {
 
             Spacer(minLength: 4)
 
+            if usage.kind == .antigravity, usage.accountName != nil || usage.isUnnamedAntigravityCLI {
+                Text(antigravitySyncLabel)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(usage.isAntigravityLive ? accent : AppColors.tertiary)
+                if usage.antigravitySource == .desktop, usage.antigravityCLIReading != nil {
+                    Text("另有 CLI")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(accent)
+                        .help("在 Antigravity 帳號設定查看 CLI 額度")
+                }
+            }
+
             if showsDragHandle {
                 Image(systemName: "line.3.horizontal")
                     .font(.system(size: 12, weight: .semibold))
@@ -128,6 +155,14 @@ struct ProviderCard: View {
                     .help("拖曳調整順序")
             }
         }
+    }
+
+    private var antigravitySyncLabel: String {
+        if usage.antigravitySource == .cli, usage.isAntigravityLive { return "CLI 即時" }
+        if usage.isAntigravityLive { return "已同步" }
+        if usage.scopedLimits.isEmpty { return "未同步" }
+        if usage.antigravitySource == .cliImport { return "CLI 舊版快照" }
+        return usage.antigravitySource == .cli ? "CLI 回報" : "上次同步"
     }
 
     private var unavailableText: String {
@@ -160,6 +195,42 @@ struct ProviderCard: View {
     }
 }
 
+/// Stands in for the meters once a login can no longer be refreshed: its numbers
+/// would never move again, so the card asks for the one action that helps.
+private struct ReloginRow: View {
+    let target: ClaudeReloginTarget
+    let accent: Color
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Color(red: 0.92, green: 0.50, blue: 0.12))
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("登入已過期，請重新登入")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(AppColors.ink)
+                Text(ClaudeConfigPath.store(target.configDir) ?? "~/.claude")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(AppColors.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Spacer(minLength: 6)
+
+            Button("重新登入") {
+                ClaudeLoginLauncher.openRelogin(target)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(accent)
+            .controlSize(.small)
+            .help("開啟終端機，在瀏覽器重新登入這個帳號")
+        }
+    }
+}
+
 private struct MeterRow: View {
     let label: String
     let remaining: Double?
@@ -167,13 +238,16 @@ private struct MeterRow: View {
     let isExpired: Bool
     let accent: Color
     let unavailableText: String
+    var labelWidth: CGFloat = 42
 
     var body: some View {
         HStack(spacing: 10) {
             Text(label)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(AppColors.secondary)
-                .frame(width: 42, alignment: .leading)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .frame(width: labelWidth, alignment: .leading)
 
             UsageProgressBar(value: progressValue, fill: displayColor)
                 .frame(height: 7)

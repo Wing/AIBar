@@ -1,13 +1,11 @@
 import Foundation
 
 /// Fetches live official Claude quota via the OAuth usage endpoint, reading each
-/// account's OAuth token from the macOS Keychain — the same storage the Claude Code
-/// CLI uses. This covers accounts that are mostly used on web / desktop and rarely
+/// account's OAuth token from the Claude Code credential store. This covers accounts that are mostly used on web / desktop and rarely
 /// run the CLI, which the local statusline files cannot reach.
 ///
-/// Accounts to monitor are listed in `~/.ai-usage/claude-accounts.json`. When that
-/// file is absent, this collector stays inactive and AIBar keeps its existing
-/// statusline-based behaviour.
+/// The signed-in default account is monitored automatically unless opted out.
+/// Additional accounts are listed in `~/.ai-usage/claude-accounts.json`.
 struct ClaudeCloudCollector {
     struct Result {
         var configured: Bool
@@ -24,7 +22,7 @@ struct ClaudeCloudCollector {
     }
 
     func collect(localFallback: ProviderUsage) -> Result {
-        let configs = loadAccountConfigs()
+        let configs = accountConfigs()
         guard !configs.isEmpty else {
             return Result(configured: false, accounts: [], errors: [])
         }
@@ -33,12 +31,19 @@ struct ClaudeCloudCollector {
         var accounts: [ProviderUsage] = []
         var errors: [String] = []
 
-        for config in configs {
+        for config in resolveIdentities(of: configs, using: client) {
             do {
                 let usage = try client.fetchUsage(for: config)
                 accounts.append(usage)
             } catch let error as ClaudeCloudError {
-                accounts.append(pendingUsage(for: config, reason: error.userMessage))
+                var usage = pendingUsage(for: config, reason: error.userMessage)
+                if case .loginExpired = error {
+                    usage.claudeRelogin = ClaudeReloginTarget(
+                        configDir: config.configDir,
+                        email: config.label.contains("@") ? config.label : nil
+                    )
+                }
+                accounts.append(usage)
                 errors.append("\(config.label): \(error.userMessage)")
             } catch {
                 accounts.append(pendingUsage(for: config, reason: error.localizedDescription))
@@ -52,6 +57,33 @@ struct ClaudeCloudCollector {
         return Result(configured: true, accounts: accounts, errors: errors)
     }
 
+    /// Replaces each account's stored label with the identity its config dir is
+    /// *currently* logged into.
+    ///
+    /// The label in `claude-accounts.json` is a snapshot of the email taken when the
+    /// account was added, and it is bound to a config dir, not to an account. Logging
+    /// a different account into that dir — on this Mac or on another one that shares
+    /// the file — leaves the label naming one account while every number below it
+    /// belongs to another. The resolved email is cached for an hour, so this costs at
+    /// most one profile call per account per hour; when it is unavailable (offline,
+    /// expired credential) the stored label is kept as the last known name.
+    private func resolveIdentities(
+        of configs: [ClaudeAccountConfig],
+        using client: ClaudeCloudClient
+    ) -> [ClaudeAccountConfig] {
+        configs.map { config in
+            guard
+                let email = client.cachedEmail(configDir: config.configDir),
+                !email.isEmpty
+            else {
+                return config
+            }
+            var resolved = config
+            resolved.label = email
+            return resolved
+        }
+    }
+
     private func pendingUsage(for config: ClaudeAccountConfig, reason: String) -> ProviderUsage {
         var usage = ProviderUsage(kind: .claude, accountName: config.label)
         usage.claudeMergeKey = ClaudeCloudClient.statuslineName(configDir: config.configDir)
@@ -60,7 +92,9 @@ struct ClaudeCloudCollector {
         return usage
     }
 
-    private func loadAccountConfigs() -> [ClaudeAccountConfig] {
+    /// The monitored accounts as configured, with paths expanded. Also used by
+    /// `UsageCollector` to map a statusline snapshot back to its config dir.
+    func accountConfigs() -> [ClaudeAccountConfig] {
         let url = homeURL()
             .appendingPathComponent(".ai-usage", isDirectory: true)
             .appendingPathComponent("claude-accounts.json")
@@ -71,7 +105,7 @@ struct ClaudeCloudCollector {
             let file = try? JSONDecoder().decode(ClaudeAccountsFile.self, from: data)
         {
             configs = file.accounts.enumerated().map { index, entry in
-                let configDir = entry.configDir.flatMap { $0.isEmpty ? nil : $0 }
+                let configDir = ClaudeConfigPath.resolve(entry.configDir, home: homeURL())
                 let label = entry.label.isEmpty ? defaultLabel(configDir: configDir, index: index) : entry.label
                 return ClaudeAccountConfig(
                     label: label,
@@ -105,36 +139,15 @@ struct ClaudeCloudCollector {
     private func implicitDefaultConfig(explicit: [ClaudeAccountConfig]) -> ClaudeAccountConfig? {
         guard !explicit.contains(where: { $0.configDir == nil }) else { return nil }
         guard !ClaudeAccountsStore.isDefaultOptedOut(fileManager: fileManager) else { return nil }
-        guard hasDefaultKeychainLogin() else { return nil }
+        guard ClaudeCredentialStore.read(configDir: nil) != nil else { return nil }
 
-        // Prefer the account's real email; fall back to the generic "default".
-        let email = ClaudeCloudClient(now: now).cachedEmail(configDir: nil)
-        let label = (email?.isEmpty == false) ? email! : "default"
+        // resolveIdentities will replace this label when the email is known.
         return ClaudeAccountConfig(
-            label: label,
+            label: "default",
             configDir: nil,
             keychainServiceOverride: nil,
             keychainAccountOverride: nil
         )
-    }
-
-    /// True when the default config dir carries a usable Claude login. Checked
-    /// before auto-enrolling so machines without Claude installed do not gain an
-    /// empty, permanently-failing card.
-    private func hasDefaultKeychainLogin() -> Bool {
-        guard
-            let blob = ClaudeKeychain.read(
-                service: ClaudeKeychain.serviceName(configDir: nil),
-                account: ClaudeKeychain.accountName()
-            ),
-            let root = (try? JSONSerialization.jsonObject(with: Data(blob.utf8))) as? [String: Any],
-            let oauth = root["claudeAiOauth"] as? [String: Any],
-            let token = oauth["accessToken"] as? String,
-            !token.isEmpty
-        else {
-            return false
-        }
-        return true
     }
 
     private func defaultLabel(configDir: String?, index: Int) -> String {
@@ -160,9 +173,13 @@ struct ClaudeAccountConfig {
 }
 
 enum ClaudeCloudError: Error {
-    case noKeychainEntry
+    case configDirMissing(String)
+    case noCredential
     case noClaudeLogin
     case tokenExpiredNoRefresh
+    /// The token endpoint answered `invalid_grant`: the refresh token is expired or
+    /// revoked, and only a new login can recover it.
+    case loginExpired(String)
     case refreshFailed(String)
     case httpError(Int, String)
     /// HTTP 429. Carries the server's `Retry-After` (seconds) when it sent one.
@@ -172,12 +189,17 @@ enum ClaudeCloudError: Error {
 
     var userMessage: String {
         switch self {
-        case .noKeychainEntry:
-            return "找不到此帳號的 Keychain 憑證(請先在該 config dir 用 CLI 登入一次)"
+        case .configDirMissing(let path):
+            let name = (path as NSString).lastPathComponent
+            return "找不到設定資料夾 \(name)(可能來自其他電腦),請重新加入此帳號"
+        case .noCredential:
+            return "找不到此帳號的憑證(請先在該 config dir 用 CLI 登入一次)"
         case .noClaudeLogin:
             return "此 Keychain 項目沒有 Claude 帳號登入(只有 MCP 憑證)"
         case .tokenExpiredNoRefresh:
             return "access token 已過期且無法刷新"
+        case .loginExpired(let detail):
+            return "登入已過期，請重新登入。伺服器回應：\(detail)"
         case .refreshFailed(let detail):
             return "token 刷新失敗:\(detail)"
         case .rateLimited:
@@ -230,14 +252,21 @@ struct ClaudeCloudClient {
     let now: Date
 
     func fetchUsage(for config: ClaudeAccountConfig) throws -> ProviderUsage {
+        // Names this account's usage cache, independent of where its credential lives.
         let service = config.keychainServiceOverride ?? ClaudeKeychain.serviceName(configDir: config.configDir)
-        let account = config.keychainAccountOverride ?? ClaudeKeychain.accountName()
         let mergeKey = Self.statuslineName(configDir: config.configDir)
 
         func build(_ json: [String: Any], capturedAt: Date, note: String?) -> ProviderUsage {
             var usage = providerUsage(from: json, label: config.label, capturedAt: capturedAt, note: note)
             usage.claudeMergeKey = mergeKey
             return usage
+        }
+
+        // A config dir that isn't on disk can never yield a credential here, so the
+        // cache beside it is a dead snapshot from another machine, not a reading that
+        // is merely late. Fail loudly instead of serving it as if it were data.
+        if let configDir = config.configDir, !FileManager.default.fileExists(atPath: configDir) {
+            throw ClaudeCloudError.configDirMissing(configDir)
         }
 
         let cached = readCache(service: service)
@@ -250,7 +279,7 @@ struct ClaudeCloudClient {
 
         // This account was recently rate-limited: hold off on hitting the API until
         // the backoff expires, and keep showing the last synced value meanwhile.
-        // Checked before the Keychain read so the hold-off also applies when there
+        // Checked before the credential read so the hold-off also applies when there
         // is no cached snapshot to show yet.
         if let until = readBackoffUntil(service: service), now < until {
             if let cached {
@@ -260,27 +289,51 @@ struct ClaudeCloudClient {
         }
 
         guard
-            let blob = ClaudeKeychain.read(service: service, account: account),
-            let root = (try? JSONSerialization.jsonObject(with: Data(blob.utf8))) as? [String: Any],
-            var oauth = root["claudeAiOauth"] as? [String: Any],
-            let accessToken0 = oauth["accessToken"] as? String
+            let credential = ClaudeCredentialStore.read(
+                configDir: config.configDir,
+                service: config.keychainServiceOverride,
+                account: config.keychainAccountOverride
+            )
         else {
             if let cached {
                 return build(cached.json, capturedAt: cached.capturedAt, note: "找不到有效憑證,顯示上次同步值")
             }
-            throw ClaudeCloudError.noKeychainEntry
+            throw ClaudeCloudError.noCredential
         }
 
-        var accessToken = accessToken0
-        // Refresh proactively if the access token has expired (or is about to).
-        if let expiresAtMS = intValue(oauth["expiresAt"]) {
+        var oauth = credential.oauth
+        var accessToken = credential.accessToken
+        // Refresh proactively if the access token has expired (or is about to). A zero
+        // or missing `expiresAt` says nothing about expiry — reading it as "expired in
+        // 1970" sent every fetch down the refresh path and reported a refresh failure
+        // for what is really just an absent field.
+        if let expiresAtMS = intValue(oauth["expiresAt"]), expiresAtMS > 0 {
             let expiresAt = Date(timeIntervalSince1970: Double(expiresAtMS) / 1000.0)
             if expiresAt.timeIntervalSince(now) <= Self.refreshSkewSeconds {
+                // A refresh token the endpoint already rejected stays rejected, so
+                // retrying it every cycle only repeats the failure. Wait until the
+                // credential changes — a re-login — before asking again.
+                if let detail = expiredLoginDetail(service: service, oauth: oauth) {
+                    throw ClaudeCloudError.loginExpired(detail)
+                }
                 do {
-                    accessToken = try refreshAndPersist(root: root, oauth: &oauth, service: service, account: account)
+                    accessToken = try refreshAndPersist(
+                        root: credential.root,
+                        oauth: &oauth,
+                        location: credential.location
+                    )
+                } catch ClaudeCloudError.loginExpired(let reason) {
+                    let detail = "\(reason)（讀自 \(credential.location.label)）"
+                    markLoginExpired(service: service, oauth: credential.oauth, detail: detail)
+                    throw ClaudeCloudError.loginExpired(detail)
                 } catch {
                     if let cached {
-                        return build(cached.json, capturedAt: cached.capturedAt, note: "token 刷新失敗,顯示上次同步值")
+                        // Say why and from where: "refresh failed" alone cannot tell a
+                        // revoked login from a network blip, or a stale Keychain copy
+                        // from the file the CLI is actually using.
+                        let reason = (error as? ClaudeCloudError)?.userMessage ?? error.localizedDescription
+                        let note = "\(reason)(讀自 \(credential.location.label)),顯示上次同步值"
+                        return build(cached.json, capturedAt: cached.capturedAt, note: note)
                     }
                     throw error
                 }
@@ -290,6 +343,7 @@ struct ClaudeCloudClient {
         do {
             let usageJSON = try requestUsage(accessToken: accessToken)
             writeCache(service: service, json: usageJSON)
+            clearLoginExpired(service: service)
             return build(usageJSON, capturedAt: now, note: nil)
         } catch let error as ClaudeCloudError {
             if case .rateLimited(let retryAfter) = error {
@@ -302,42 +356,60 @@ struct ClaudeCloudClient {
         }
     }
 
-    /// Resolves an account's email from /api/oauth/profile, cached for a long time
-    /// (email rarely changes). Used to give the default account a proper label
-    /// without adding meaningful API load. Returns nil if unavailable.
+    /// Resolves which account a config dir is logged into, from /api/oauth/profile.
+    ///
+    /// The answer is cached, but the cache is keyed to the credential it was derived
+    /// from, not only to a TTL: logging a different account into the same dir keeps
+    /// the dir (and so the cache file) but replaces the Keychain item, and a plain
+    /// time-based cache would keep naming the previous account for up to an hour —
+    /// precisely the window in which the displayed name would be lying. Returns nil
+    /// when the identity cannot be established at all.
     func cachedEmail(configDir: String?) -> String? {
         let service = ClaudeKeychain.serviceName(configDir: configDir)
         let url = cacheURL(service: "email-\(service)")
+        let cached = (try? Data(contentsOf: url))
+            .flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+
+        let credential = ClaudeCredentialStore.read(configDir: configDir)
+        let token = credential?.accessToken
+        let fingerprint = token.map(ClaudeKeychain.fingerprint(ofToken:))
+        // An expired login's access token is dead as well; asking the profile
+        // endpoint with it would fail every cycle until the user signs in again.
+        let loginExpired = credential.flatMap { expiredLoginDetail(service: service, oauth: $0.oauth) } != nil
 
         if
-            let data = try? Data(contentsOf: url),
-            let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-            let timestamp = doubleValue(object["captured_at"]),
-            now.timeIntervalSince(Date(timeIntervalSince1970: timestamp)) < 3600
+            let cached,
+            let email = cached["email"] as? String,
+            let timestamp = doubleValue(cached["captured_at"]),
+            now.timeIntervalSince(Date(timeIntervalSince1970: timestamp)) < 3600,
+            // Same credential as the one this email was resolved from.
+            let fingerprint, cached["credential"] as? String == fingerprint
         {
-            return object["email"] as? String
+            return email
         }
 
         guard
-            let blob = ClaudeKeychain.read(service: service, account: ClaudeKeychain.accountName()),
-            let root = (try? JSONSerialization.jsonObject(with: Data(blob.utf8))) as? [String: Any],
-            let oauth = root["claudeAiOauth"] as? [String: Any],
-            let token = oauth["accessToken"] as? String,
+            !loginExpired,
+            let token,
+            let fingerprint,
             let profile = fetchProfile(accessToken: token),
             let email = profile.email
         else {
-            // Fall back to a stale cached email if the lookup fails.
-            if
-                let data = try? Data(contentsOf: url),
-                let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            {
-                return object["email"] as? String
+            // Fall back to the last known email if the lookup fails — but not when the
+            // credential has demonstrably changed, since it would name the wrong account.
+            if let cached, fingerprint == nil || cached["credential"] as? String == fingerprint {
+                return cached["email"] as? String
             }
             return nil
         }
 
         try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
-        if let data = try? JSONSerialization.data(withJSONObject: ["captured_at": now.timeIntervalSince1970, "email": email]) {
+        let payload: [String: Any] = [
+            "captured_at": now.timeIntervalSince1970,
+            "email": email,
+            "credential": fingerprint
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: payload) {
             try? data.write(to: url, options: .atomic)
         }
         return email
@@ -426,6 +498,45 @@ struct ClaudeCloudClient {
         try? out.write(to: cacheURL(service: service), options: .atomic)
     }
 
+    // MARK: - Expired-login marker
+
+    /// Remembers which refresh token the endpoint rejected, by fingerprint only, so
+    /// the same dead token is not retried while a new login is picked up at once.
+    /// Kept apart from the usage cache because an account can expire before it ever
+    /// had a successful reading.
+    private func loginExpiredURL(service: String) -> URL {
+        cacheURL(service: "login-expired-\(service)")
+    }
+
+    /// The recorded failure when `oauth` still carries the rejected refresh token.
+    private func expiredLoginDetail(service: String, oauth: [String: Any]) -> String? {
+        guard
+            let refreshToken = oauth["refreshToken"] as? String, !refreshToken.isEmpty,
+            let data = try? Data(contentsOf: loginExpiredURL(service: service)),
+            let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+            object["credential"] as? String == ClaudeKeychain.fingerprint(ofToken: refreshToken)
+        else {
+            return nil
+        }
+        return object["detail"] as? String ?? ""
+    }
+
+    private func markLoginExpired(service: String, oauth: [String: Any], detail: String) {
+        guard let refreshToken = oauth["refreshToken"] as? String, !refreshToken.isEmpty else { return }
+        try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+        let payload: [String: Any] = [
+            "marked_at": now.timeIntervalSince1970,
+            "credential": ClaudeKeychain.fingerprint(ofToken: refreshToken),
+            "detail": detail
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        try? data.write(to: loginExpiredURL(service: service), options: .atomic)
+    }
+
+    private func clearLoginExpired(service: String) {
+        try? FileManager.default.removeItem(at: loginExpiredURL(service: service))
+    }
+
     /// The account name the statusline hook would derive for a config dir, used to
     /// dedupe cloud accounts against statusline accounts. Mirrors the hook: the
     /// default dir is "default"; otherwise the dir's basename with unsafe
@@ -489,12 +600,12 @@ struct ClaudeCloudClient {
         return object
     }
 
-    /// Returns the new access token and persists the rotated credentials to Keychain.
+    /// Returns the new access token and persists the rotated credentials back to the
+    /// store they were read from.
     private func refreshAndPersist(
         root: [String: Any],
         oauth: inout [String: Any],
-        service: String,
-        account: String
+        location: ClaudeCredentialStore.Location
     ) throws -> String {
         guard let refreshToken = oauth["refreshToken"] as? String, !refreshToken.isEmpty else {
             throw ClaudeCloudError.tokenExpiredNoRefresh
@@ -520,7 +631,11 @@ struct ClaudeCloudClient {
         if let error { throw ClaudeCloudError.refreshFailed(error.localizedDescription) }
         guard let response, let data else { throw ClaudeCloudError.refreshFailed("無回應") }
         guard response.statusCode == 200 else {
-            throw ClaudeCloudError.refreshFailed("HTTP \(response.statusCode) \(snippet(data))")
+            let summary = Self.oauthErrorSummary(data)
+            if Self.oauthErrorCode(data) == "invalid_grant" {
+                throw ClaudeCloudError.loginExpired(summary)
+            }
+            throw ClaudeCloudError.refreshFailed("HTTP \(response.statusCode) \(summary)")
         }
         guard
             let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -532,11 +647,8 @@ struct ClaudeCloudClient {
         // Re-read the freshest blob before writing, to avoid clobbering a concurrent
         // CLI refresh, then merge only the token fields we changed.
         var mergedRoot = root
-        if
-            let fresh = ClaudeKeychain.read(service: service, account: account),
-            let freshRoot = (try? JSONSerialization.jsonObject(with: Data(fresh.utf8))) as? [String: Any]
-        {
-            mergedRoot = freshRoot
+        if let fresh = ClaudeCredentialStore.read(at: location) {
+            mergedRoot = fresh.root
         }
         var mergedOauth = (mergedRoot["claudeAiOauth"] as? [String: Any]) ?? oauth
         mergedOauth["accessToken"] = newAccess
@@ -546,11 +658,20 @@ struct ClaudeCloudClient {
         if let expiresIn = doubleValue(object["expires_in"]) {
             mergedOauth["expiresAt"] = Int((now.timeIntervalSince1970 + expiresIn) * 1000)
         }
+        // Mirror the CLI: take a new refresh-token lifetime and scope list only when
+        // the response carries them, and otherwise keep what is stored. Dropping
+        // them left the CLI's "login expires in N days" warning reading a stale date.
+        if let refreshExpiresIn = doubleValue(object["refresh_token_expires_in"]) {
+            mergedOauth["refreshTokenExpiresAt"] = Int((now.timeIntervalSince1970 + refreshExpiresIn) * 1000)
+        }
+        if let scope = object["scope"] as? String {
+            mergedOauth["scopes"] = scope.split(separator: " ").map(String.init)
+        }
         mergedRoot["claudeAiOauth"] = mergedOauth
         oauth = mergedOauth
 
-        guard ClaudeKeychain.write(service: service, account: account, json: mergedRoot) else {
-            throw ClaudeCloudError.refreshFailed("寫回 Keychain 失敗")
+        guard ClaudeCredentialStore.write(mergedRoot, to: location) else {
+            throw ClaudeCloudError.refreshFailed("寫回憑證失敗")
         }
         return newAccess
     }
@@ -601,6 +722,30 @@ struct ClaudeCloudClient {
         guard let date = formatter.date(from: raw) else { return nil }
         let delay = date.timeIntervalSince(now)
         return delay > 0 ? delay : nil
+    }
+
+    /// The OAuth `error` code of a token-endpoint error body, e.g. `invalid_grant`.
+    static func oauthErrorCode(_ data: Data) -> String? {
+        ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["error"] as? String
+    }
+
+    /// The telling part of a token-endpoint error body — e.g. `invalid_grant: …` —
+    /// short enough for the status popover, instead of raw JSON.
+    static func oauthErrorSummary(_ data: Data) -> String {
+        let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        var summary: String
+        if let code = object?["error"] as? String {
+            // OAuth shape: {"error": "invalid_grant", "error_description": "..."}
+            summary = code
+            if let description = object?["error_description"] as? String { summary += ": \(description)" }
+        } else if let error = object?["error"] as? [String: Any], let type = error["type"] as? String {
+            // API shape: {"error": {"type": "...", "message": "..."}}
+            summary = type
+            if let message = error["message"] as? String { summary += ": \(message)" }
+        } else {
+            summary = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return String(summary.prefix(120))
     }
 
     private func snippet(_ data: Data) -> String {

@@ -3,6 +3,7 @@ import Foundation
 enum ProviderKind: String, CaseIterable, Identifiable {
     case codex
     case claude
+    case antigravity
 
     var id: String { rawValue }
 
@@ -10,6 +11,7 @@ enum ProviderKind: String, CaseIterable, Identifiable {
         switch self {
         case .codex: return "Codex"
         case .claude: return "Claude"
+        case .antigravity: return "Antigravity"
         }
     }
 
@@ -17,6 +19,7 @@ enum ProviderKind: String, CaseIterable, Identifiable {
         switch self {
         case .codex: return "CX"
         case .claude: return "CL"
+        case .antigravity: return "AG"
         }
     }
 
@@ -24,6 +27,7 @@ enum ProviderKind: String, CaseIterable, Identifiable {
         switch self {
         case .codex: return "Codex 本機額度快照"
         case .claude: return "官方 statusline 剩餘"
+        case .antigravity: return "Antigravity 桌面版額度"
         }
     }
 
@@ -31,6 +35,7 @@ enum ProviderKind: String, CaseIterable, Identifiable {
         switch self {
         case .codex: return "terminal.fill"
         case .claude: return "sparkles"
+        case .antigravity: return "triangle"
         }
     }
 }
@@ -57,7 +62,9 @@ struct TokenTotals: Equatable {
     }
 }
 
-struct RateWindow: Equatable {
+struct RateWindow: Codable, Equatable, Sendable {
+    static let unknownResetMaxAge: TimeInterval = 15 * 60
+
     var usedPercent: Double?
     var windowMinutes: Int?
     var resetsAt: Date?
@@ -67,18 +74,36 @@ struct RateWindow: Equatable {
         guard let usedPercent else { return nil }
         return min(max(100 - usedPercent, 0), 100)
     }
+
+    func validCodexQuota(at date: Date) -> RateWindow? {
+        guard let usedPercent, (0...100).contains(usedPercent),
+              !isExpired, resetsAt.map({ $0 > date }) ?? true else { return nil }
+        return self
+    }
 }
 
-/// A per-model weekly window (e.g. "Fable") that sits alongside the overall
-/// "All models" limit. Surfaced in the card only; intentionally kept out of the
-/// menu-bar worst-quota calculation, which tracks the overall session/weekly caps.
-struct ScopedLimit: Equatable {
+/// An allowance for a specific model or group of models.
+struct ScopedLimit: Codable, Equatable, Sendable {
     var label: String
     var window: RateWindow
 }
 
+enum AntigravityQuotaSource: String, Codable {
+    case desktop
+    case cli
+    case cliImport
+}
+
+/// A config dir whose login the token endpoint rejected, and who was signed in there.
+struct ClaudeReloginTarget: Equatable {
+    /// nil means the default `~/.claude`.
+    var configDir: String?
+    var email: String?
+}
+
 struct ProviderUsage: Identifiable, Equatable {
     var id: String {
+        if kind == .antigravity { return orderKey }
         if let accountName, !accountName.isEmpty {
             return "\(kind.rawValue)-\(accountName)"
         }
@@ -95,12 +120,12 @@ struct ProviderUsage: Identifiable, Equatable {
     var rollingFiveHours = TokenTotals()
     var dailyTotals: [Date: TokenTotals] = [:]
     var latestEventAt: Date?
+    var rateLimitCapturedAt: Date?
     var events: Int = 0
     var sourceFiles: Int = 0
     var primaryLimit: RateWindow?
     var secondaryLimit: RateWindow?
-    /// Per-model weekly windows (e.g. Fable), parsed from the official `limits`
-    /// array. Displayed below the overall limits; not part of the menu-bar worst %.
+    /// Claude's per-model limits or Antigravity's model group windows.
     var scopedLimits: [ScopedLimit] = []
     var planType: String?
     var latestModel: String?
@@ -109,6 +134,38 @@ struct ProviderUsage: Identifiable, Equatable {
     var statuslineCapturedAt: Date?
     var limitErrorAt: Date?
     var note: String?
+    var isAntigravityLive = false
+    var isAntigravityCLILive = false
+    var antigravitySource = AntigravityQuotaSource.desktop
+    var antigravityDesktopReading: AntigravityAccountReading?
+    var antigravityCLIReading: AntigravityAccountReading?
+    var antigravityCLISyncError: String?
+    /// Set when this Claude account's login can no longer be refreshed; the card
+    /// then offers a re-login for its config dir instead of frozen numbers.
+    var claudeRelogin: ClaudeReloginTarget?
+
+    @discardableResult
+    mutating func retainCodexQuota(from previous: ProviderUsage?, at date: Date, reason: String) -> Bool {
+        guard let previous, let capturedAt = previous.rateLimitCapturedAt else { return false }
+        func retainedWindow(_ window: RateWindow?) -> RateWindow? {
+            // Without a reset time, use the same 15-minute freshness limit as the session fallback.
+            guard let window, window.resetsAt != nil || date.timeIntervalSince(capturedAt) <= RateWindow.unknownResetMaxAge else {
+                return nil
+            }
+            return window.validCodexQuota(at: date)
+        }
+        let primary = retainedWindow(previous.primaryLimit)
+        let secondary = retainedWindow(previous.secondaryLimit)
+        guard primary != nil || secondary != nil else { return false }
+
+        primaryLimit = primary
+        secondaryLimit = secondary
+        rateLimitCapturedAt = capturedAt
+        planType = previous.planType
+        accountName = previous.accountName
+        note = "\(reason)；暫時顯示 \(DateFormatters.reset.string(from: capturedAt)) 的上次有效額度，稍後自動重試。"
+        return true
+    }
 
     var weekTotal: TokenTotals {
         dailyTotals.values.reduce(TokenTotals()) { partial, totals in
@@ -119,13 +176,15 @@ struct ProviderUsage: Identifiable, Equatable {
     }
 
     var displayTitle: String {
-        guard kind == .claude, let accountName = displayAccountName else {
+        if isUnnamedAntigravityCLI { return "Antigravity 目前 CLI" }
+        guard kind != .codex, let accountName = displayAccountName else {
             return kind.title
         }
         return "\(kind.title) \(accountName)"
     }
 
     var menuBarCode: String {
+        if isUnnamedAntigravityCLI { return "AG CLI" }
         guard kind == .claude, let accountName = displayAccountName else {
             return kind.menuBarCode
         }
@@ -179,7 +238,19 @@ struct ProviderUsage: Identifiable, Equatable {
     }
 
     var hasOfficialLimits: Bool {
-        primaryLimit != nil || secondaryLimit != nil
+        primaryLimit != nil || secondaryLimit != nil || (kind == .antigravity && !scopedLimits.isEmpty)
+    }
+
+    var isUnnamedAntigravityCLI: Bool {
+        kind == .antigravity && antigravitySource == .cli && accountName == nil
+    }
+
+    func antigravityRemaining(at date: Date = Date()) -> Double? {
+        scopedLimits.compactMap { limit -> Double? in
+            let window = limit.window
+            guard !window.isExpired, window.resetsAt.map({ $0 > date }) ?? true else { return nil }
+            return window.remainingPercent
+        }.min()
     }
 
     /// Stable identity for persisting the user's custom card order. Uses the merge
@@ -188,6 +259,9 @@ struct ProviderUsage: Identifiable, Equatable {
         switch kind {
         case .codex: return "codex"
         case .claude: return "claude:\(claudeMergeKey ?? accountName ?? "default")"
+        case .antigravity:
+            if isUnnamedAntigravityCLI { return "antigravity:current-cli" }
+            return displayAccountName.map { "antigravity:\($0.lowercased())" } ?? "antigravity"
         }
     }
 }
@@ -202,6 +276,10 @@ enum MenuBarCodeResolver {
             codes[0].caseInsensitiveCompare(codes[1]) == .orderedSame
         else {
             return codes
+        }
+
+        if providers.allSatisfy({ $0.kind == .antigravity }) {
+            return ["AG1", "AG2"]
         }
 
         if
@@ -245,10 +323,11 @@ struct UsageSnapshot: Equatable {
     var codex = ProviderUsage(kind: .codex)
     var claude = ProviderUsage(kind: .claude)
     var claudeAccounts: [ProviderUsage] = []
+    var antigravityAccounts = [ProviderUsage(kind: .antigravity)]
     var capturedAt = Date()
     var errors: [String] = []
 
     var providers: [ProviderUsage] {
-        [codex] + (claudeAccounts.isEmpty ? [claude] : claudeAccounts)
+        [codex] + (claudeAccounts.isEmpty ? [claude] : claudeAccounts) + antigravityAccounts
     }
 }
